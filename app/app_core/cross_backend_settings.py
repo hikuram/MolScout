@@ -11,6 +11,20 @@ CROSS_BACKEND_UI_DEFAULTS: dict[str, object] = {
 }
 
 
+def cross_backend_defaults_for_save(
+    values: Mapping[str, object],
+    saved_defaults: Mapping[str, object],
+    *,
+    eligible: bool,
+) -> dict[str, object]:
+    """Do not replace a saved preference with a temporary job fallback."""
+    source = values if eligible else saved_defaults
+    return {
+        name: source.get(name, default)
+        for name, default in CROSS_BACKEND_UI_DEFAULTS.items()
+    }
+
+
 def selected_models(values: Mapping[str, object]) -> list[str]:
     model = values.get("cross_model", "none")
     if model not in ("none", "pet-omol-s", "pet-omol-l"):

@@ -495,3 +495,99 @@ def test_offline_pinned_calculator_factory_passes_dtype_and_checkpoint(
     assert calls == [("matmul", "highest")]
     with pytest.raises(FileNotFoundError):
         cross_module._default_calculator_factory("pet-omol-s", "float32", "cuda")
+
+
+@pytest.mark.parametrize("prefix,allow_optpoints,source", [
+    ("session", True, "both"),
+    ("session_cat", False, "initial_path"),
+])
+def test_ineligible_ui_returns_none_preserves_choices_and_restores(
+    prefix, allow_optpoints, source,
+):
+    # Execute the real render function without importing the Streamlit app or
+    # the calculator stack. The fake widgets record their keys and values.
+    from contextlib import nullcontext
+
+    state = {
+        f"{prefix}_cross_model": "pet-omol-l",
+        f"{prefix}_cross_precision": "float64",
+        f"{prefix}_cross_source": source,
+    }
+    original = dict(state)
+    calls = []
+
+    class FakeStreamlit:
+        session_state = state
+
+        def expander(self, *args, **kwargs):
+            return nullcontext()
+
+        def caption(self, *args, **kwargs):
+            pass
+
+        def columns(self, n):
+            return [self] * n
+
+        def radio(self, label, options, *, key, **kwargs):
+            calls.append((key, list(options), kwargs.get("disabled", False)))
+            state.setdefault(key, options[kwargs.get("index", 0)])
+            assert state[key] in options
+            return state[key]
+
+        selectbox = radio
+
+    tree = ast.parse((ROOT / "app/app_ui/views.py").read_text())
+    names = {"render_cross_backend_settings", "selectbox_default_kwargs"}
+    functions = ast.Module(body=[n for n in tree.body if isinstance(n, ast.FunctionDef)
+                                 and n.name in names], type_ignores=[])
+    ns = {"st": FakeStreamlit(), "t": lambda text: text,
+          "CROSS_BACKEND_UI_DEFAULTS": CROSS_BACKEND_UI_DEFAULTS}
+    exec(compile(functions, "views.py", "exec"), ns)
+    render = ns["render_cross_backend_settings"]
+
+    assert render(prefix, eligible=False, allow_optpoints=allow_optpoints) == CROSS_BACKEND_UI_DEFAULTS
+    assert calls == [(f"{prefix}_cross_model_unavailable", ["none"], True)]
+    assert {key: state[key] for key in original} == original
+    assert cross_backend_config_overrides(render(prefix, eligible=False,
+        allow_optpoints=allow_optpoints))["CROSS_BACKEND_MODELS"] == []
+    calls.clear()
+    restored = render(prefix, eligible=True, allow_optpoints=allow_optpoints)
+    assert restored == {"cross_model": "pet-omol-l", "cross_precision": "float64", "cross_source": source}
+    assert all(not disabled for _, _, disabled in calls)
+    assert cross_backend_config_overrides(restored)["CROSS_BACKEND_MODELS"] == ["pet-omol-l"]
+
+
+@pytest.mark.parametrize("eligible", [False, True])
+def test_cross_backend_defaults_save_does_not_persist_temporary_fallback(eligible):
+    from app_core.cross_backend_settings import cross_backend_defaults_for_save
+
+    saved = {"cross_model": "pet-omol-l", "cross_precision": "float64",
+             "cross_source": "both", "unrelated": 1}
+    new_choice = {"cross_model": "pet-omol-s", "cross_precision": "float32",
+                  "cross_source": "auto"}
+    values = new_choice if eligible else CROSS_BACKEND_UI_DEFAULTS
+    result = cross_backend_defaults_for_save(values, saved, eligible=eligible)
+    assert result == (new_choice if eligible else {k: saved[k] for k in CROSS_BACKEND_UI_DEFAULTS})
+    assert saved["cross_model"] == "pet-omol-l"
+    assert saved["unrelated"] == 1
+    assert cross_backend_defaults_for_save(values, {}, eligible=False) == CROSS_BACKEND_UI_DEFAULTS
+
+
+def test_both_gui_save_flows_use_saved_defaults_when_ineligible():
+    tree = ast.parse((ROOT / "app/app_ui/views.py").read_text())
+    functions = {item.name: item for item in tree.body if isinstance(item, ast.FunctionDef)}
+    for name, section in (("render_job_submission", "PATH_SUBMIT_SECTION"),
+                          ("render_concat_submission", "CONCAT_SUBMIT_SECTION")):
+        node = functions[name]
+        render = next(n for n in ast.walk(node) if isinstance(n, ast.Call)
+                      and isinstance(n.func, ast.Name) and n.func.id == "render_cross_backend_settings")
+        save = next(n for n in ast.walk(node) if isinstance(n, ast.Call)
+                    and isinstance(n.func, ast.Name) and n.func.id == "save_submit_defaults")
+        fallback = next(n for n in ast.walk(save) if isinstance(n, ast.Call)
+                        and isinstance(n.func, ast.Name) and n.func.id == "cross_backend_defaults_for_save")
+        saved = fallback.args[1]
+        assert isinstance(saved, ast.Call) and saved.func.id == "session_submit_defaults"
+        assert saved.args[1].id == section
+        assert all(next(k.value for k in n.keywords if k.arg == "eligible").id == "cross_backend_eligible"
+                   for n in (render, fallback))
+        assert fallback.args[0].id == "cross_backend_settings"

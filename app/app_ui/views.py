@@ -51,6 +51,7 @@ from app_core.paths import APP_DIR, AUTO_REFRESH_SECONDS, SESSION_RETENTION_DAYS
 from app_core.cross_backend_settings import (
     CROSS_BACKEND_UI_DEFAULTS,
     cross_backend_config_overrides,
+    cross_backend_defaults_for_save,
     selected_models as selected_cross_backend_models,
 )
 from app_core.population_settings import (
@@ -2059,6 +2060,26 @@ def render_cross_backend_settings(
     prefix: str, *, eligible: bool = True, allow_optpoints: bool = True
 ) -> dict[str, object]:
     """Optional secondary MLIP single points, independent of the Primary path."""
+    if not eligible:
+        # These widget keys are deliberately not rendered in this branch.
+        # Re-save their existing values to interrupt Streamlit's widget cleanup
+        # without changing the user's pending choice or saved defaults.
+        for name in CROSS_BACKEND_UI_DEFAULTS:
+            key = f"{prefix}_{name}"
+            if key in st.session_state:
+                st.session_state[key] = st.session_state[key]
+        with st.expander(t("Cross-backend MLIP Delta E (optional)"), expanded=False):
+            st.radio(
+                t("Evaluation model"), ["none"],
+                format_func=lambda _: t("None (default)"), horizontal=True,
+                key=f"{prefix}_cross_model_unavailable", disabled=True,
+            )
+            st.caption(t(
+                "Cross-backend evaluation is unavailable for this workflow. "
+                "Your saved preferences are retained."
+            ))
+        return dict(CROSS_BACKEND_UI_DEFAULTS)
+
     values: dict[str, object] = {}
     with st.expander(t("Cross-backend MLIP Delta E (optional)"), expanded=False):
         st.caption(t(
@@ -2075,7 +2096,7 @@ def render_cross_backend_settings(
         values["cross_model"] = st.radio(
             t("Evaluation model"), model_options,
             format_func=lambda value: model_labels[value], horizontal=True,
-            key=model_key, disabled=not eligible,
+            key=model_key,
             **selectbox_default_kwargs(model_key, model_options, "none"),
         )
         cols = st.columns(2)
@@ -2086,7 +2107,6 @@ def render_cross_backend_settings(
             ["float32", "float64"],
             format_func=lambda value: "FP32 (highest)" if value == "float32" else "FP64",
             key=precision_key,
-            disabled=not eligible,
             **selectbox_default_kwargs(precision_key, ["float32", "float64"], "float32"),
         )
         source_options = (
@@ -2107,13 +2127,9 @@ def render_cross_backend_settings(
             source_options,
             format_func=lambda value: source_labels[value],
             key=source_key,
-            disabled=not eligible,
             **selectbox_default_kwargs(source_key, source_options, "auto"),
         )
-        if not eligible:
-            st.caption(t("Available only for OrbMol Primary calculations (not MF-SCAN or figure refresh)."))
-        else:
-            st.caption(t("No PET model is selected by default; results are saved to cross_backend.csv."))
+        st.caption(t("No PET model is selected by default; results are saved to cross_backend.csv."))
     return values
 
 
@@ -3426,9 +3442,10 @@ def render_job_submission(session: dict) -> None:
             key=save_fig_key,
             **widget_default_kwargs(save_fig_key, value=True),
         )
+        cross_backend_eligible = method == "orbmol" and not mf_scan_active and preset != "Figure refresh only"
         cross_backend_settings = render_cross_backend_settings(
             session_id,
-            eligible=method == "orbmol" and not mf_scan_active and preset != "Figure refresh only",
+            eligible=cross_backend_eligible,
         )
 
         st.space("small")
@@ -3467,7 +3484,11 @@ def render_job_submission(session: dict) -> None:
                 "temp": float(temp),
                 "result_name": result_name,
                 **population_settings,
-                **cross_backend_settings,
+                **cross_backend_defaults_for_save(
+                    cross_backend_settings,
+                    session_submit_defaults(session, PATH_SUBMIT_SECTION),
+                    eligible=cross_backend_eligible,
+                ),
                 "refine_input_on": bool(refine_input_on),
                 "pick_optpoints_on": bool(pick_optpoints_on),
                 "save_fig_on": bool(save_fig_on),
@@ -3970,9 +3991,10 @@ def render_concat_submission(session: dict) -> None:
             key=save_fig_key,
             **widget_default_kwargs(save_fig_key, value=True),
         )
+        cross_backend_eligible = method == "orbmol" and not bool(do_opt)
         cross_backend_settings = render_cross_backend_settings(
             f"{session_id}_cat",
-            eligible=method == "orbmol" and not bool(do_opt),
+            eligible=cross_backend_eligible,
             allow_optpoints=False,
         )
         module_settings = render_module_settings(f"{session_id}_cat", include_initial_path_method=False)
@@ -4014,7 +4036,11 @@ def render_concat_submission(session: dict) -> None:
                 "temp": float(temp),
                 "result_name": result_name,
                 **population_settings,
-                **cross_backend_settings,
+                **cross_backend_defaults_for_save(
+                    cross_backend_settings,
+                    session_submit_defaults(session, CONCAT_SUBMIT_SECTION),
+                    eligible=cross_backend_eligible,
+                ),
                 "save_fig_on": bool(save_fig_on),
                 "pick_optpoints_on": False,
             },

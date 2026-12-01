@@ -93,6 +93,7 @@
   "Create new session": "新規セッション作成",
   "Create or select a session from the sidebar first.": "先に sidebar で session を作成または選択してください。",
   "Cross-backend MLIP Delta E": "異種MLIPによるΔE比較",
+  "Cross-backend evaluation is unavailable for this workflow. Your saved preferences are retained.": "このワークフローでは異種MLIP比較を行いません。保存済みの設定は保持されます。",
   "Cross-backend MLIP Delta E (optional)": "異種MLIPによるΔE比較（オプション）",
   "DFT anchor interval": "DFT anchor 間隔",
   "DFT anchor interval exceeds the number of SCAN steps; only the first and last points will be DFT anchors.": "DFT anchor interval が SCAN step 数を超えています。この場合、最初と最後の点だけが DFT anchor になります。",
