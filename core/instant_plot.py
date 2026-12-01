@@ -173,6 +173,11 @@ def instant_plot(dataframe, peak_idx, fig_name):
     # Exclude x/index helper columns from y-plot candidates
     plot_cols = [c for c in colnames if c not in ["# image", "previous_#image"]]
 
+    if len(dataframe) == 1:
+        # An undefined relative energy or rejected thermal correction should
+        # not occupy an empty panel in a single-structure figure.
+        plot_cols = [c for c in plot_cols if np.isfinite(_safe_float_array(dataframe[c])).any()]
+
     if len(plot_cols) == 0:
         log("Warn", "No numeric columns found to plot in the dataframe.")
         return
@@ -217,6 +222,16 @@ def instant_plot(dataframe, peak_idx, fig_name):
                 ncols=ncols,
                 plateau_half_width=0.30,
             )
+        elif len(dataframe) == 1:
+            # A line without a marker cannot show a single evaluated frame.
+            x = float(dataframe["# image"].iloc[0])
+            y = float(dataframe[colname].iloc[0])
+            ax.plot([x], [y], marker="o", linestyle="None", color=palette[n])
+            ax.set_xticks([x])
+            ax.set_xlabel("# image")
+            ax.annotate(_format_value_label(y), (x, y), xytext=(0, 6),
+                        textcoords="offset points", ha="center", va="bottom", fontsize=8)
+            ax.margins(x=0.15, y=0.2)
         else:
             sns.lineplot(
                 data=dataframe,
