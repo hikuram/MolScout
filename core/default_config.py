@@ -9,7 +9,7 @@ IRC_ON: bool = True
 PICK_OPTPOINTS_ON: bool = True
 OPT_OPTPOINTS_AGAIN_ON: bool = False
 VIB_ON: bool = True
-REFINE_ENERGY_ON: bool = True
+REFINE_ENERGY_ON: bool = False
 OTHER_JOBS_EXAMPLE_ON: bool = False
 CALC_RMSD_ON: bool = True
 WRITE_SUGGESTIONS_ON: bool = True
@@ -20,7 +20,7 @@ CURRENT_DIR: str = "."
 TIME_LOG_NAME: str = "timing.log"
 
 # Calculation settings
-CALC_TYPE: str = "orbmol" # "orbmol", "orbmol+alpb", "pyscf", "pyscf_high"
+CALC_TYPE: str = "so3lr-tauri" # "orbmol", "orbmol+alpb", "pyscf", "pyscf_high"
 REFINE_CALC_TYPE: str = "pyscf_high"
 DEVICE: str = "cuda" # "cuda" or "cpu"
 
@@ -47,6 +47,12 @@ POPULATION_FAST_EXPORT: bool = False
 CROSS_BACKEND_MODELS: list[str] = []  # "pet-omol-s", "pet-omol-l"
 CROSS_BACKEND_PRECISION: str = "float32"  # "float32" or "float64"
 CROSS_BACKEND_SOURCE: str = "auto"  # "auto" (optpoints preferred), "optpoints", "initial_path", "both"
+
+# SO3LR Tauri (explicit release for reproducibility).
+TAURI_SIZE: str = "l"
+TAURI_RELEASE: str = "2606"
+TAURI_LR_CUTOFF: float = 100.0
+TAURI_EXPORT_AUX: bool = True
 
 # OrbMol settings
 ORBMOL_VERSION: str = "v2" # "v1", "v2"

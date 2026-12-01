@@ -61,7 +61,9 @@ def write_job_manifest(
         config_payload["runtime_path"] = relative_job_path(runtime_config_path, job_root)
 
     payload = {
-        "version": 1,
+        "version": 2,
+        "execution_contract_version": 1,
+        "method": str(job.get("method") or ""),
         "job_id": job_id,
         "job_name": str(job.get("name") or job_id),
         "workflow": str(job.get("workflow") or ""),

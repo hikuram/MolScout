@@ -7,8 +7,6 @@ import os
 import sys
 import json
 from typing import Any, Dict
-from orb_models.forcefield import pretrained
-from orb_models.forcefield.inference.calculator import ORBCalculator
 
 # Project modules
 import default_config as g
@@ -374,6 +372,7 @@ def build_pyscf_3c(atoms, base_name, profile):
 
 def load_orbmol_model():
     """Load the selected OrbMol model."""
+    from orb_models.forcefield import pretrained
     orbmol_version = str(getattr(g, "ORBMOL_VERSION", "v2")).lower()
 
     if orbmol_version == "v2":
@@ -401,13 +400,19 @@ def make_calculator(calc_type, atoms, base_name):
         else:
             calculator = build_pyscf_standard(atoms, base_name, profile)
 
+    elif calc_type == "so3lr-tauri":
+        from tauri_aux import make_tauri_calculator
+        calculator = make_tauri_calculator(atoms)
+
     # orbmol
     elif calc_type == "orbmol":
+        from orb_models.forcefield.inference.calculator import ORBCalculator
         orbff, atoms_adapter = load_orbmol_model()
         calculator = ORBCalculator(orbff, atoms_adapter=atoms_adapter, device=g.DEVICE)
 
     # orbmol+alpb
     elif calc_type == "orbmol+alpb":
+        from orb_models.forcefield.inference.calculator import ORBCalculator
         from ase.calculators.mixing import LinearCombinationCalculator
         from dual_tblite_delta import DualTBLite
         

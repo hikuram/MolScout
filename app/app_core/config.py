@@ -51,8 +51,9 @@ WORKFLOW_LABELS = {
     },
 }
 
-METHOD_OPTIONS = ["orbmol", "orbmol+alpb", "pyscf", "pyscf_high", "custom"]
+METHOD_OPTIONS = ["so3lr-tauri", "orbmol", "orbmol+alpb", "pyscf", "pyscf_high", "custom"]
 ORBMOL_VERSION_OPTIONS = ["v2", "v1"]
+DEFAULT_METHOD = "so3lr-tauri"
 DEFAULT_ORBMOL_VERSION = str(_load_core_default("ORBMOL_VERSION", "v2"))
 DEFAULT_ALPB_SOLVENT = str(_load_core_default("ALPB_SOLVENT", "water"))
 DEFAULT_TBLITE_ACCURACY = float(_load_core_default("TBLITE_ACCURACY", 0.02))

@@ -381,9 +381,9 @@ def test_single_frame_plot_renders_marker_and_no_blank_delta_panel(monkeypatch, 
 
 
 def test_cat_gui_and_json_flags():
-    ns = {}
-    source = ROOT / "app/app_core/json_submission.py"
-    exec(compile(source.read_text(), str(source), "exec"), ns)
+    sys.path.insert(0, str(ROOT / "app"))
+    from app_core import json_submission
+    ns = vars(json_submission)
     config = {"INIT_PATH_METHOD": "CAT", "INIT_PATH_SEARCH_ON": True,
               "PICK_OPTPOINTS_ON": True, "OPT_OPTPOINTS_AGAIN_ON": True,
               "TSOPT_ON": True, "IRC_ON": True}

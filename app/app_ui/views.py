@@ -31,6 +31,7 @@ from app_core.archive_manager import (
 from app_core.config import (
     DEFAULT_ALPB_SOLVENT,
     DEFAULT_ORBMOL_VERSION,
+    DEFAULT_METHOD,
     DEFAULT_TBLITE_ACCURACY,
     IMAGE_EXTENSIONS,
     INPUT_EXTENSIONS,
@@ -54,6 +55,7 @@ from app_core.cross_backend_settings import (
     cross_backend_defaults_for_save,
     selected_models as selected_cross_backend_models,
 )
+from app_core.tauri_settings import DEFAULT_TAURI_SIZE, TAURI_SIZES, validate_tauri_job
 from app_core.population_settings import (
     POPULATION_UI_DEFAULTS,
     population_config_overrides,
@@ -244,9 +246,11 @@ MODULE_DEFAULTS = {
 }
 
 METHOD_DEFAULTS = {
-    "method": "orbmol",
-    "custom": "orbmol",
+    "method": DEFAULT_METHOD,
+    "custom": DEFAULT_METHOD,
     "orbmol_version": DEFAULT_ORBMOL_VERSION,
+    "tauri_size": DEFAULT_TAURI_SIZE,
+    "tauri_export_aux": True,
     "alpb_solvent": "None",
     "tblite": "hybrid",
     "tblite_accuracy": DEFAULT_TBLITE_ACCURACY,
@@ -442,9 +446,10 @@ def sync_workflow_dependent_state(session_id: str, preset: str) -> None:
     path_prefix = f"{session_id}_path"
     st.session_state[f"{path_prefix}_init_path_method"] = "DMF"
     reset_initial_path_detail_settings(path_prefix)
-    st.session_state[f"{session_id}_method"] = "orbmol"
-    st.session_state[f"{session_id}_custom"] = "orbmol"
+    st.session_state[f"{session_id}_method"] = DEFAULT_METHOD
+    st.session_state[f"{session_id}_custom"] = DEFAULT_METHOD
     st.session_state[f"{session_id}_orbmol_version"] = DEFAULT_ORBMOL_VERSION
+    st.session_state[f"{session_id}_tauri_size"] = DEFAULT_TAURI_SIZE
     st.session_state[f"{session_id}_alpb_solvent"] = "None"
     st.session_state[f"{session_id}_tblite"] = "hybrid"
     st.session_state[f"{session_id}_tblite_accuracy"] = DEFAULT_TBLITE_ACCURACY
@@ -1730,7 +1735,7 @@ def render_method_live_controls(
     alpb_labels = {
         "ch2cl2": "ch2cl2 (dichloromethane)",
     }
-    st.session_state.setdefault(custom_key, "orbmol")
+    st.session_state.setdefault(custom_key, DEFAULT_METHOD)
 
     if DEFAULT_ORBMOL_VERSION in ORBMOL_VERSION_OPTIONS:
         orbmol_index = ORBMOL_VERSION_OPTIONS.index(DEFAULT_ORBMOL_VERSION)
@@ -1786,13 +1791,18 @@ def render_method_live_controls(
         is_orbmol = method == "orbmol"
         if not is_orbmol:
             st.session_state[alpb_key] = "None"
-        orbmol_version = method_cols[2].selectbox(
-            "OrbMol version",
-            ORBMOL_VERSION_OPTIONS,
-            key=orbmol_key,
-            disabled=not is_orbmol,
-            **({} if orbmol_key in st.session_state else {"index": orbmol_index}),
-        )
+        if method == "so3lr-tauri":
+            tauri_key = f"{prefix}_tauri_size"
+            st.session_state.setdefault(tauri_key, DEFAULT_TAURI_SIZE)
+            method_cols[2].selectbox("Tauri size", list(TAURI_SIZES), key=tauri_key,
+                                     format_func=lambda size: size.upper())
+            orbmol_version = st.session_state.get(orbmol_key, DEFAULT_ORBMOL_VERSION)
+        else:
+            orbmol_version = method_cols[2].selectbox(
+                "OrbMol version", ORBMOL_VERSION_OPTIONS, key=orbmol_key,
+                disabled=not is_orbmol,
+                **({} if orbmol_key in st.session_state else {"index": orbmol_index}),
+            )
         alpb_solvent = method_cols[3].selectbox(
             "Add ALPB solvent",
             alpb_options,
@@ -1801,6 +1811,8 @@ def render_method_live_controls(
             format_func=lambda value: alpb_labels.get(value, value),
             **selectbox_default_kwargs(alpb_key, alpb_options, "None"),
         )
+        if method == "so3lr-tauri":
+            st.caption(t("Tauri worker: isolated molecules, FP64. Model weights: CC BY-NC 4.0. Inline DFT refinement and cross-worker evaluation are not yet available."))
     return method, str(orbmol_version), str(alpb_solvent), is_orbmol and alpb_solvent != "None"
 
 
@@ -2731,7 +2743,7 @@ def render_job_detail(
         )
         overrides = job.get("config_overrides", {})
         st.caption(
-            f"OrbMol version: {overrides.get('ORBMOL_VERSION', DEFAULT_ORBMOL_VERSION)} | "
+            f"Model: {overrides.get('TAURI_SIZE', DEFAULT_TAURI_SIZE).upper() if job.get('method') == 'so3lr-tauri' else overrides.get('ORBMOL_VERSION', DEFAULT_ORBMOL_VERSION)} | "
             f"ALPB solvent: {overrides.get('ALPB_SOLVENT', DEFAULT_ALPB_SOLVENT)} | "
             f"TBLITE accuracy: {overrides.get('TBLITE_ACCURACY', DEFAULT_TBLITE_ACCURACY)}"
         )
@@ -3413,6 +3425,11 @@ def render_job_submission(session: dict) -> None:
         with output_cols[1]:
             note = st.text_input("job note", value="", key=f"{session_id}_note")
         population_settings = render_population_output_settings(session_id)
+        tauri_prefix = session_id
+        tauri_size = str(st.session_state.get(f"{tauri_prefix}_tauri_size", DEFAULT_TAURI_SIZE))
+        aux_key = f"{tauri_prefix}_tauri_export_aux"
+        tauri_export_aux = st.checkbox(t("Export Tauri observables (selected trajectories, extxyz + CSV)"),
+            key=aux_key, disabled=method != "so3lr-tauri", **widget_default_kwargs(aux_key, value=True))
 
         st.markdown("**6. Extra Workflow Options**")
         extra_cols = st.columns(3)
@@ -3472,9 +3489,11 @@ def render_job_submission(session: dict) -> None:
             {
                 "preset": preset,
                 **module_settings,
-                "method": st.session_state.get(f"{session_id}_method", "orbmol"),
+                "method": st.session_state.get(f"{session_id}_method", DEFAULT_METHOD),
                 "custom": st.session_state.get(f"{session_id}_custom", method),
                 "orbmol_version": orbmol_version,
+                "tauri_size": tauri_size,
+                "tauri_export_aux": bool(tauri_export_aux),
                 "alpb_solvent": st.session_state.get(f"{session_id}_alpb_solvent", alpb_solvent),
                 "tblite": tblite_method,
                 "tblite_accuracy": tblite_accuracy,
@@ -3545,6 +3564,11 @@ def render_job_submission(session: dict) -> None:
         if mf_scan_active
         else "orbmol+alpb" if method == "orbmol" and alpb_solvent != "None" else method
     )
+    if effective_method == "so3lr-tauri":
+        try:
+            validate_tauri_job({"TAURI_SIZE": tauri_size, "TAURI_EXPORT_AUX": bool(tauri_export_aux)}, refine=bool(do_refine))
+        except ValueError as exc:
+            errors.append(str(exc))
     if alpb_solvent != "None" and method != "orbmol" and not mf_scan_active:
         errors.append("Add ALPB solvent is only available when Method is 'orbmol'. Select 'None' or choose 'orbmol'.")
     if selected_cross_backend_models(cross_backend_settings):
@@ -3738,6 +3762,10 @@ def render_job_submission(session: dict) -> None:
     job["tblite_method"] = tblite_method
     job["config_overrides"] = {
         "ORBMOL_VERSION": str(orbmol_version),
+        "TAURI_SIZE": tauri_size,
+        "TAURI_RELEASE": "2606",
+        "TAURI_LR_CUTOFF": 100.0,
+        "TAURI_EXPORT_AUX": bool(tauri_export_aux),
         "ALPB_SOLVENT": str(alpb_solvent),
         "TBLITE_ACCURACY": float(tblite_accuracy),
         "INIT_PATH_METHOD": module_settings["init_path_method"],
@@ -3982,6 +4010,11 @@ def render_concat_submission(session: dict) -> None:
         with output_cols[1]:
             note = st.text_input("job note", value="", key=f"{session_id}_cat_note")
         population_settings = render_population_output_settings(f"{session_id}_cat")
+        tauri_prefix = f"{session_id}_cat"
+        tauri_size = str(st.session_state.get(f"{tauri_prefix}_tauri_size", DEFAULT_TAURI_SIZE))
+        aux_key = f"{tauri_prefix}_tauri_export_aux"
+        tauri_export_aux = st.checkbox(t("Export Tauri observables (selected trajectories, extxyz + CSV)"),
+            key=aux_key, disabled=method != "so3lr-tauri", **widget_default_kwargs(aux_key, value=True))
 
         st.markdown("**5. Extra Workflow Options**")
         extra_cols = st.columns(3)
@@ -4022,9 +4055,11 @@ def render_concat_submission(session: dict) -> None:
             CONCAT_SUBMIT_SECTION,
             {
                 **module_settings,
-                "method": st.session_state.get(f"{session_id}_cat_method", "orbmol"),
+                "method": st.session_state.get(f"{session_id}_cat_method", DEFAULT_METHOD),
                 "custom": st.session_state.get(f"{session_id}_cat_custom", method),
                 "orbmol_version": orbmol_version,
+                "tauri_size": tauri_size,
+                "tauri_export_aux": bool(tauri_export_aux),
                 "alpb_solvent": alpb_solvent,
                 "tblite": tblite_method,
                 "tblite_accuracy": tblite_accuracy,
@@ -4076,6 +4111,11 @@ def render_concat_submission(session: dict) -> None:
     if not result_name.endswith(".csv"):
         errors.append(t('Result CSV name must end with `.csv`.'))
     effective_method = "orbmol+alpb" if method == "orbmol" and alpb_solvent != "None" else method
+    if effective_method == "so3lr-tauri":
+        try:
+            validate_tauri_job({"TAURI_SIZE": tauri_size, "TAURI_EXPORT_AUX": bool(tauri_export_aux)}, refine=bool(do_refine))
+        except ValueError as exc:
+            errors.append(str(exc))
     if alpb_solvent != "None" and method != "orbmol":
         errors.append("Add ALPB solvent is only available when Method is 'orbmol'. Select 'None' or choose 'orbmol'.")
     if selected_cross_backend_models(cross_backend_settings):
@@ -4224,6 +4264,10 @@ def render_concat_submission(session: dict) -> None:
 
     job["config_overrides"] = {
         "ORBMOL_VERSION": str(orbmol_version),
+        "TAURI_SIZE": tauri_size,
+        "TAURI_RELEASE": "2606",
+        "TAURI_LR_CUTOFF": 100.0,
+        "TAURI_EXPORT_AUX": bool(tauri_export_aux),
         "ALPB_SOLVENT": str(alpb_solvent),
         "TBLITE_ACCURACY": float(tblite_accuracy),
         "INIT_PATH_METHOD": "CAT",

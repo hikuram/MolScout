@@ -176,7 +176,7 @@ def organize_run_output_files(output_dir: Path) -> int:
         if not path.is_file():
             continue
         relative = path.relative_to(output_dir)
-        if relative == Path("resolved_config.json"):
+        if relative == Path("resolved_config.json") or relative.parts[0] == "tauri_aux":
             continue
         if relative.parts and relative.parts[0] in category_roots:
             continue
@@ -399,6 +399,35 @@ def workflow_script_name(workflow: str) -> str:
 
 
 def start_job_process(job: dict) -> dict:
+    if os.environ.get("MOLSCOUT_EXECUTION_MODE") == "container":
+        from .worker_contract import REQUEST, STATUS, CANCEL, atomic_json, make_request
+        root = Path(job["stdout_log"]).parent
+        if job.get("execution_mode") == "container" and job.get("status") in {"running", "cancel_requested"}:
+            return job  # a previous queue admission may have committed the job before queue state
+        try:
+            request = make_request(job, root)
+            if request["worker"] == "tauri":
+                from .tauri_settings import validate_tauri_job
+                cfg = read_json(root / request["arguments"]["config"], {}) if request["arguments"]["config"] else {}
+                validate_tauri_job(cfg, refine=bool(cfg.get("REFINE_ENERGY_ON", request["arguments"]["refine"])))
+        except (Exception, SystemExit) as exc:
+            job.update(status="failed", completion_reason="invalid_worker_request", status_message=str(exc), finished_at=now_iso(), queue_position=None)
+            save_job(job)
+            return job
+        for filename in (STATUS, CANCEL):
+            (root / filename).unlink(missing_ok=True)
+        Path(job["stdout_log"]).write_text("Waiting for container dispatcher.\n", encoding="utf-8")
+        job.update(execution_mode="container", execution_request_id=request["request_id"],
+                   worker_kind=request["worker"], pid=None, process_group_id=None,
+                   status="running", started_at=now_iso(), exit_code=None,
+                   runtime_status_file=str(root / STATUS), exit_code_file=None,
+                   completion_reason="", status_message="Waiting for container dispatcher.",
+                   cancel_requested_at=None, force_kill_sent_at=None)
+        # Persist the job before publishing the request; the DB and filesystem
+        # cannot form one atomic transaction. A missing request fails closed.
+        save_job(job)
+        atomic_json(root / REQUEST, request)
+        return job
     stdout_log = Path(job["stdout_log"])
     exit_code_file = stdout_log.with_suffix(".exit")
     runtime_status_file = runtime_status_path_for(stdout_log)
@@ -479,6 +508,42 @@ exit "$code"
 
 
 def sync_job_status(job: dict) -> dict:
+    if job.get("execution_mode") == "container":
+        if job.get("status") not in {"running", "cancel_requested"}:
+            return job
+        from .worker_contract import STATUS, read_json as read_worker_json
+        root = Path(job["stdout_log"]).parent
+        runtime = read_worker_json(root / STATUS)
+        if runtime.get("request_id") != job.get("execution_request_id"):
+            if not (root / "execution_request.json").is_file():
+                message = "Worker request missing; queue held. Check dispatcher and job directory."
+            else:
+                from .paths import QUEUE_DIR
+                heartbeat = read_worker_json(QUEUE_DIR / "dispatcher_heartbeat.json")
+                age = seconds_since(heartbeat.get("updated_at"))
+                message = "Waiting for container dispatcher." if age is not None and age < 120 else "Dispatcher heartbeat unavailable or stale; queue held."
+            if job.get("status_message") != message:
+                job["status_message"] = message
+                save_job(job)
+            return job  # fail closed until the dispatcher acknowledges the request
+        phase = runtime.get("phase")
+        if job.get("status") == "cancel_requested" and phase not in {"finished", "failed", "cancelled"}:
+            from .worker_contract import CANCEL, atomic_json
+            if not (root / CANCEL).exists():
+                atomic_json(root / CANCEL, {"request_id": job["execution_request_id"], "requested_at": now_iso()})
+        if phase in {"finished", "failed", "cancelled"}:
+            job["exit_code"] = runtime.get("exit_code")
+            job["worker_image_id"] = runtime.get("image_id")
+            finalize_job(job, runtime, runtime.get("exit_code"), process_group_running=False)
+            if runtime.get("error"):
+                job["status_message"] = runtime["error"]
+            save_job(job)
+        elif phase:
+            message = f"Container: {phase} ({runtime.get('container', '')})"
+            if job.get("status_message") != message:
+                job["status_message"] = message
+                save_job(job)
+        return job
     exit_code = None
     exit_code_file = job.get("exit_code_file")
     if exit_code_file and Path(exit_code_file).exists():
@@ -564,6 +629,16 @@ def sync_job_status(job: dict) -> dict:
 
 
 def stop_job(job: dict) -> str:
+    if job.get("execution_mode") == "container":
+        from .worker_contract import CANCEL, atomic_json
+        if job.get("status") not in {"running", "cancel_requested"}:
+            return "not_running"
+        job.update(status="cancel_requested", cancel_requested_at=now_iso(),
+                   status_message="Cancellation requested; waiting for container stop confirmation.")
+        save_job(job)
+        atomic_json(Path(job["stdout_log"]).parent / CANCEL,
+                    {"request_id": job["execution_request_id"], "requested_at": now_iso()})
+        return "signaled"
     pgid = process_group_id(job)
     if not process_group_is_running(pgid):
         return "not_running"

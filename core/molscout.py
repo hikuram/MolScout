@@ -9,9 +9,6 @@ from typing import List
 # Third-party
 import numpy as np
 import scipy.constants as const
-import torch
-from orb_models.forcefield import pretrained
-from orb_models.forcefield.inference.calculator import ORBCalculator
 import pandas as pd
 from ase import Atoms, units
 from ase.io import write
@@ -28,7 +25,6 @@ from instant_plot import instant_plot
 from dmf import DirectMaxFlux, interpolate_fbenm
 from sella import Sella, Constraints
 from sella_ext_AdaptiveIRC import AdaptiveIRC
-from pyscf_exporter import export_pyscf_single_point
 
 # --- Separated Modules ---
 from ase_calculators import make_calculator, get_pyscf_profile, get_solvation_info, load_pyscf_config
@@ -1205,6 +1201,7 @@ def refine_energy_img(xyz_name, refine_type="pyscf_high"):
         energy_kcal = energy_eV * g.EV_TO_KCAL_MOL
 
         try:
+            from pyscf_exporter import export_pyscf_single_point
             export_pyscf_single_point(
                 img,
                 prefix=img_name + "_refine",
@@ -1921,6 +1918,9 @@ def csv_has_missing_initial_energies(csv_file):
 
 
 def write_cat_initial_energies(traj_name, csv_name):
+    if g.CALC_TYPE == "so3lr-tauri":
+        write_energies(traj_name, csv_name, energy_recalc=True)
+        return
     write_energies(traj_name, csv_name)
     if getattr(g, 'REFINE_INPUT_ON', False):
         return
@@ -1939,6 +1939,7 @@ if __name__ == '__main__':
     parser.add_argument("--config", type=str, default=None, help="JSON configuration file applied before CLI overrides")
     parser.add_argument("-c", "--charge", type=int, required=True, help="system total charge")
     parser.add_argument("-m", "--method", type=str, default=None, help="calculation method of the PES")
+    parser.add_argument("--tauri-size", choices=["s", "m", "l"], default=None)
     parser.add_argument("--orbmol-version", type=str, choices=["v1", "v2"], default=None, help="OrbMol model version")
     parser.add_argument("--alpb-solvent", type=str, default=None, help="ALPB solvent name")
     parser.add_argument("--tblite-accuracy", type=float, default=None, help="TBLite accuracy")
@@ -2005,6 +2006,8 @@ if __name__ == '__main__':
         cli_overrides["CALC_TYPE"] = args.method
     if args.result is not None:
         cli_overrides["R_CSV"] = args.result
+    if args.tauri_size is not None:
+        cli_overrides["TAURI_SIZE"] = args.tauri_size
     if args.orbmol_version is not None:
         cli_overrides["ORBMOL_VERSION"] = args.orbmol_version
     if args.alpb_solvent is not None:
@@ -2039,6 +2042,9 @@ if __name__ == '__main__':
         g.TSOPT_ON = False
         g.IRC_ON = False
 
+    if g.CALC_TYPE == "so3lr-tauri":
+        if g.REFINE_ENERGY_ON or g.SCAN_MF_ON or g.CROSS_BACKEND_MODELS:
+            sys.exit("abort: Tauri worker does not support inline DFT refinement, MF-SCAN or cross-backend evaluation in Phase 1/2")
     validate_runtime_inputs()
 
     save_config(config_to_dict(g), "resolved_config.json")
@@ -2076,7 +2082,7 @@ if __name__ == '__main__':
             process_local_maxima()
             
     elif not getattr(g, 'PRESERVE_CSV_ON', False):
-        if getattr(g, 'INIT_RECALC_MODE_ON', False):
+        if getattr(g, 'INIT_RECALC_MODE_ON', False) or g.CALC_TYPE == "so3lr-tauri":
             #Ignore the file's energy, strictly recalculate
             write_energies(g.I_TRAJ, g.R_CSV, energy_recalc=True)
         else:
@@ -2085,6 +2091,12 @@ if __name__ == '__main__':
     
     # Finish the Primary workflow before any optional secondary MLIP is loaded.
     finalize_run()
+    if g.CALC_TYPE == "so3lr-tauri" and getattr(g, "TAURI_EXPORT_AUX", True) and not g.PRESERVE_CSV_ON:
+        try:
+            from tauri_aux import export_tauri_aux
+            export_tauri_aux()
+        except Exception as exc:
+            log("Warn", f"Tauri auxiliary export failed: {type(exc).__name__}: {exc}")
     if getattr(g, "CROSS_BACKEND_MODELS", []):
         try:
             from cross_backend import compare_primary_with_pet

@@ -1,0 +1,53 @@
+"""Fixed worker entrypoint. Only the selected job directory is mounted."""
+import os
+import hashlib
+import importlib.metadata
+import platform
+import sys
+from pathlib import Path
+from .worker_contract import REQUEST, atomic_json, read_json, worker_args
+from .workflow_runner import run_workflow
+
+
+def main():
+    root = Path(sys.argv[1]).resolve()
+    request = read_json(root / REQUEST)
+    args = worker_args(request, root)
+    if request['worker'] != os.environ.get('MOLSCOUT_WORKER_KIND'):
+        raise RuntimeError('Wrong worker image for requested method')
+    # Preserve the config supplied by the GUI. Do not silently disable requested work.
+    config = read_json(args.config) if args.config else {}
+    if request['worker'] == 'tauri':
+        from .tauri_settings import validate_tauri_job
+        validate_tauri_job(config, refine=bool(config.get('REFINE_ENERGY_ON', args.refine)))
+    # The GUI always stages PySCF's profile as a separate job-local artifact.
+    # Bind it to the worker's own path; leave the submitted JSON unchanged.
+    if args.config and (root / 'pyscf_config.json').is_file():
+        config['PYSCF_CONFIG_FILE'] = str(root / 'pyscf_config.json')
+        runtime_config = root / 'worker_config.json'
+        atomic_json(runtime_config, config)
+        args.config = str(runtime_config)
+    packages = {}
+    for name in ('ase', 'sella', 'pydmf', 'cyipopt', 'pyscf', 'gpu4pyscf', 'orb-models',
+                 'upet', 'torch', 'so3lr', 'jax', 'jaxlib', 'flax', 'jax-md', 'numpy', 'scipy'):
+        try:
+            packages[name] = importlib.metadata.version(name)
+        except importlib.metadata.PackageNotFoundError:
+            continue
+    revision = Path('/opt/so3lr-revision.txt')
+    lock = Path('/opt/so3lr/uv.lock')
+    provenance = {'schema_version': 1, 'request_id': request['request_id'], 'worker': request['worker'],
+                  'method': args.method, 'python': platform.python_version(), 'packages': packages}
+    if request['worker'] == 'tauri':
+        provenance.update(model=f"so3lr-tauri-{args.tauri_size or config.get('TAURI_SIZE', 'l')}-{config.get('TAURI_RELEASE', '2606')}",
+                          model_license='CC BY-NC 4.0', precision='float64',
+                          lr_cutoff_A=config.get('TAURI_LR_CUTOFF', 100.0),
+                          so3lr_revision=revision.read_text().strip() if revision.is_file() else None,
+                          upstream_lock_sha256=hashlib.sha256(lock.read_bytes()).hexdigest() if lock.is_file() else None)
+    atomic_json(root / 'worker_environment.json', provenance)
+    os.chdir(root)
+    run_workflow(args)
+
+
+if __name__ == '__main__':
+    main()

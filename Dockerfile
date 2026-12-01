@@ -76,7 +76,7 @@ RUN python3 -m pip install --no-cache-dir \
 
 COPY . /opt/MolScout
 
-ENV PYTHONPATH="/opt/gpu4pyscf:/opt/MolScout/core:${PYTHONPATH}" \
+ENV PYTHONPATH="/opt/gpu4pyscf:/opt/MolScout/app:/opt/MolScout/core:${PYTHONPATH}" \
     HF_HOME=/opt/MolScout/.cache/huggingface
 
 # Cache fonts and OrbMol models for offline execution.

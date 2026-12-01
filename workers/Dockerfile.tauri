@@ -1,0 +1,30 @@
+FROM python:3.12-slim-bookworm
+ARG SO3LR_REF=main
+ENV DEBIAN_FRONTEND=noninteractive \
+    XLA_PYTHON_CLIENT_PREALLOCATE=false \
+    JAX_ENABLE_X64=true \
+    SELLA_DISABLE_GPU=1 \
+    MPLBACKEND=Agg \
+    PYTHONUNBUFFERED=1
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    git git-lfs ca-certificates build-essential gfortran pkg-config \
+    libblas-dev liblapack-dev coinor-libipopt-dev coinor-libipopt1v5 \
+    libgomp1 fontconfig && rm -rf /var/lib/apt/lists/*
+RUN python3 -m pip install --no-cache-dir 'uv>=0.11.26' \
+    && git clone https://github.com/general-molecular-simulations/so3lr.git /opt/so3lr \
+    && cd /opt/so3lr && git checkout "$SO3LR_REF" && git lfs pull \
+    && git rev-parse HEAD > /opt/so3lr-revision.txt \
+    && uv sync --locked --no-default-groups --extra cuda12 --python 3.12 \
+    && cd /opt/so3lr/so3lr/models && sha256sum -c SHA256SUMS
+ENV PATH="/opt/so3lr/.venv/bin:${PATH}" \
+    PYTHONPATH="/opt/MolScout/app:/opt/MolScout/core"
+# Use upstream's installed versions as constraints when adding MolScout's
+# reaction-path tools. Never upgrade JAX/Flax/ASE behind the lockfile's back.
+RUN uv pip freeze --python /opt/so3lr/.venv/bin/python | grep -E '^[a-zA-Z0-9_.-]+==' > /tmp/so3lr-constraints.txt \
+    && uv pip install --python /opt/so3lr/.venv/bin/python \
+      -c /tmp/so3lr-constraints.txt 'pydmf>=1.2.1' 'cyipopt>=1.6.1' 'sella>=2.6.0' \
+      'pandas>=3.0.3' 'matplotlib>=3.10.9' 'seaborn>=0.13.2' 'rmsd>=1.6.5' 'pyscf>=2.13.0' \
+    && uv pip check --python /opt/so3lr/.venv/bin/python \
+    && python3 -c "import inspect; from so3lr import So3lrCalculator; assert {'model','precision','has_aux','observables','lr_cutoff'} <= set(inspect.signature(So3lrCalculator).parameters)"
+COPY . /opt/MolScout
+WORKDIR /opt/MolScout

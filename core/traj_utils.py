@@ -225,16 +225,29 @@ def write_energies(traj_name, csv_name=None, energy_recalc=False, previous_image
         else:
             scan_col_name = f"SCAN_value"
     
+    reusable_calc = None
+    reusable_numbers = None
     try:
         for i, atoms in enumerate(traj_in):
             if energy_recalc:
-                atoms.info = {"charge": g.CHARGE, "spin": g.MULT}
-                atoms.calc = make_calculator(g.CALC_TYPE, atoms, "energy_recalc")
+                atoms.info.update({"charge": g.CHARGE, "spin": g.MULT})
+                if g.CALC_TYPE == "so3lr-tauri":
+                    from tauri_aux import apply_electronic_state
+                    apply_electronic_state(atoms)
+                    numbers = tuple(atoms.numbers)
+                    if reusable_calc is None or numbers != reusable_numbers:
+                        reusable_calc = make_calculator(g.CALC_TYPE, atoms, "energy_recalc")
+                        reusable_numbers = numbers
+                    atoms.calc = reusable_calc
+                else:
+                    atoms.calc = make_calculator(g.CALC_TYPE, atoms, "energy_recalc")
             try:
                 energy_ev = atoms.get_potential_energy()
                 energy_hartree = energy_ev * g.EV_TO_HARTREE
                 energy_kcal = energy_ev * g.EV_TO_KCAL_MOL
             except Exception as e:
+                if energy_recalc and getattr(g, "CALC_TYPE", "") == "so3lr-tauri":
+                    raise RuntimeError(f"Tauri energy evaluation failed: {traj_name} frame {i}") from e
                 log("Warn", f"Missing value for {traj_name} frame {i}: {e}")
                 energy_ev, energy_hartree, energy_kcal = None, None, None
 

@@ -17,6 +17,7 @@ services:
       retries: 10
 
   molscout:
+    image: molscout-legacy:local
     build:
       dockerfile: Dockerfile
       args:
@@ -25,6 +26,8 @@ services:
     init: true
     restart: always
     depends_on:
+      dispatcher:
+        condition: service_started
       postgres:
         condition: service_healthy
     environment:
@@ -34,6 +37,7 @@ services:
       PGDATABASE: ${POSTGRES_DB:-molscout}
       PGUSER: ${POSTGRES_USER:-molscout}
       PGPASSWORD: ${POSTGRES_PASSWORD:-molscout}
+      MOLSCOUT_EXECUTION_MODE: container
       MOLSCOUT_CANCEL_GRACE_SECONDS: ${MOLSCOUT_CANCEL_GRACE_SECONDS:-15}
       MOLSCOUT_DISK_MAX_USED_PCT: ${MOLSCOUT_DISK_MAX_USED_PCT:-90}
       MOLSCOUT_DISK_MIN_FREE_GB: ${MOLSCOUT_DISK_MIN_FREE_GB:-5}
@@ -51,6 +55,31 @@ services:
       #- ./app/.streamlit/:/opt/MolScout/app/.streamlit
       #- /etc/certificate:/etc/certificate
     command: ["streamlit", "run", "/opt/MolScout/app/streamlit_app.py"]
+
+  dispatcher:
+    build:
+      context: .
+      dockerfile: workers/Dockerfile.dispatcher
+    restart: always
+    init: true
+    network_mode: none
+    environment:
+      MOLSCOUT_HOST_DATA_DIR: ${MOLSCOUT_HOST_DATA_DIR:-${PWD}/data}
+      MOLSCOUT_CANCEL_GRACE_SECONDS: ${MOLSCOUT_CANCEL_GRACE_SECONDS:-15}
+    volumes:
+      - ./data:/opt/MolScout/data
+      - /var/run/docker.sock:/var/run/docker.sock
+
+  tauri-worker:
+    image: molscout-tauri:local
+    profiles: [worker-images]
+    build:
+      context: .
+      dockerfile: workers/Dockerfile.tauri
+      args:
+        SO3LR_REF: ${SO3LR_REF:-main}
+    # Build-only service; the dispatcher creates a fresh container per job.
+    command: ["python3", "-c", "print('Tauri worker image; use the dispatcher')"]
 
 volumes:
   molscout_postgres:

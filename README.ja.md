@@ -1,5 +1,7 @@
 # MolScout
 
+> **暫定 Phase 1/2（SO3LR Tauri）:** [独立Worker版の導入手順・出力仕様・制約](docs/06_worker_phase1_2.ja.md)。既定MethodはTauri-L。以下の旧版手順より先に、この手順を確認してください。
+
 [English](README.md)
 
 Current application version: **v0.4.7**

@@ -10,12 +10,13 @@ from .config import WORKFLOW_LABELS
 from .paths import CORE_DIR
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv=None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Run a MolScout workflow with GUI-provided overrides.")
     parser.add_argument("--workflow", choices=list(WORKFLOW_LABELS.keys()), required=True)
     parser.add_argument("--directory", required=True)
     parser.add_argument("--charge", type=int, required=True)
     parser.add_argument("--method", required=True)
+    parser.add_argument("--tauri-size", choices=["s", "m", "l"], default=None)
     parser.add_argument("--orbmol-version", choices=["v1", "v2"], default=None)
     parser.add_argument("--result", default="result.csv")
     parser.add_argument("--temperature", type=float, default=298.15)
@@ -30,7 +31,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--input")
     parser.add_argument("--catfiles", nargs="+")
     parser.add_argument("--config")
-    return parser.parse_args()
+    return parser.parse_args(argv)
 
 
 def apply_workflow_flags(args: argparse.Namespace) -> None:
@@ -82,6 +83,8 @@ def build_script_argv(args: argparse.Namespace) -> list[str]:
         "-rs",
         args.result,
     ]
+    if args.tauri_size is not None:
+        argv.extend(["--tauri-size", args.tauri_size])
     if args.orbmol_version is not None:
         argv.extend(["--orbmol-version", args.orbmol_version])
     if args.catfiles:
@@ -101,6 +104,10 @@ def build_script_argv(args: argparse.Namespace) -> list[str]:
 
 def main() -> None:
     args = parse_args()
+    run_workflow(args)
+
+
+def run_workflow(args):
     apply_workflow_flags(args)
     sys.argv = build_script_argv(args)
     runpy.run_path(str(CORE_DIR / "molscout.py"), run_name="__main__")

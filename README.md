@@ -1,5 +1,7 @@
 # MolScout
 
+> **Experimental Phase 1/2 (SO3LR Tauri):** See [worker setup, output contract and limitations (Japanese)](docs/06_worker_phase1_2.ja.md) before following the legacy instructions below. Default method: Tauri-L.
+
 [日本語](README.ja.md)
 
 Current application version: **v0.4.7**

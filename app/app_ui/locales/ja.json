@@ -321,5 +321,7 @@
   "Evaluation model": "評価モデル",
   "None (default)": "なし（初期設定）",
   "Both (Primary path + optpoints)": "両方（Primary経路＋optpoints）",
-  "No PET model is selected by default; results are saved to cross_backend.csv.": "PETモデルは初期OFFです。結果はcross_backend.csvへ保存します。"
+  "No PET model is selected by default; results are saved to cross_backend.csv.": "PETモデルは初期OFFです。結果はcross_backend.csvへ保存します。",
+  "Export Tauri observables (selected trajectories, extxyz + CSV)": "Tauri付加情報を出力（選択構造系列、extxyz＋CSV）",
+  "Tauri worker: isolated molecules, FP64. Model weights: CC BY-NC 4.0. Inline DFT refinement and cross-worker evaluation are not yet available.": "Tauri Worker：孤立分子、FP64。モデル重みはCC BY-NC 4.0。ジョブ内DFT精密化・コンテナ横断評価は未対応です。"
 }

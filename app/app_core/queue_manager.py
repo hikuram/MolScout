@@ -172,8 +172,9 @@ def run_next_queued_job() -> dict:
             state["jobs"] = [item for item in state["jobs"] if item.get("queue_key") != next_item.get("queue_key")]
             return state
         started = start_job_process(job)
-        next_item["status"] = "running"
-        state["running_job_id"] = queue_key(started["session_id"], started["job_id"])
+        next_item["status"] = started["status"]
+        if started["status"] in {"running", "cancel_requested"}:
+            state["running_job_id"] = queue_key(started["session_id"], started["job_id"])
         return state
 
     return mutate_queue_state(mutator)

@@ -21,6 +21,7 @@ ENERGY_KEYS = (
     "dftb_energy_eV",
     "mlip_energy",
     "orbmol_energy",
+    "tauri_energy_eV",
     "xtb_energy",
     "E",
 )
@@ -321,8 +322,7 @@ def build_frame_table(structures: list[Any]) -> pd.DataFrame:
     rows: list[dict[str, Any]] = []
     for idx, atoms in enumerate(structures):
         energy = _get_energy(atoms)
-        rows.append(
-            {
+        row = {
                 "step": idx,
                 "energy": energy,
                 "relative_energy": math.nan,
@@ -331,7 +331,12 @@ def build_frame_table(structures: list[Any]) -> pd.DataFrame:
                 "natoms": len(atoms),
                 "formula": atoms.get_chemical_formula(),
             }
-        )
+        for key, value in atoms.info.items():
+            if key.startswith("tauri_") and isinstance(value, (str, int, float, np.number)):
+                row[key] = value
+            elif key in {"source_trajectory", "source_frame", "geometry_sha256"}:
+                row[key] = value
+        rows.append(row)
 
     df = pd.DataFrame(rows)
     if "energy" in df and df["energy"].notna().any():
@@ -440,6 +445,23 @@ def build_chemiscope_dataset(
             prop["description"] = descriptions[column]
         properties[str(column)] = prop
         text_properties.add(str(column))
+
+    # ASE extxyz preserves per-atom arrays, but Chemiscope needs explicit
+    # atom-target properties. Never substitute zeros for missing model outputs.
+    if structures:
+        atom_names = set.intersection(*(set(a.arrays) for a in structures))
+        for name in sorted(atom_names):
+            if not name.startswith("tauri_"):
+                continue
+            arrays = [np.asarray(a.arrays[name], dtype=float) for a in structures]
+            if all(v.shape == (len(a),) and np.all(np.isfinite(v)) for a, v in zip(structures, arrays)):
+                prop = {"target": "atom", "values": np.concatenate(arrays).tolist()}
+                if name == "tauri_partial_charges":
+                    prop["units"] = "e"
+                    prop["description"] = "SO3LR Tauri model partial charges (not DFT population charges)."
+                elif "energy" in name or name.endswith("nlh_repulsion"):
+                    prop["units"] = "eV"
+                properties[name] = prop
 
     if "step" not in properties:
         properties["step"] = {
