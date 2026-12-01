@@ -1925,6 +1925,8 @@ def render_workflow_preview_dialog(
         t('Controlled by `TSOPT_ON`. When ON, run TS optimization with Sella.'),
         "*_tsopt.xyz / *_tsopt.traj" if do_ts else "",
     )
+    if not do_path and do_ts:
+        st.caption(t("For a single-frame input, TS optimization runs directly and saves one optimized optpoint, regardless of the optpoints option. IRC runs only after successful TS optimization."))
     render_workflow_preview_step(
         6,
         "IRC forward and reverse",
@@ -1979,7 +1981,6 @@ def render_concat_workflow_preview_dialog(
     do_opt: bool,
     do_vib: bool,
     do_refine: bool,
-    pick_optpoints_on: bool,
     save_fig_on: bool,
     population_settings: dict[str, object],
     cross_backend_settings: dict[str, object],
@@ -2023,20 +2024,13 @@ def render_concat_workflow_preview_dialog(
     )
     render_workflow_preview_step(
         5,
-        "Pick and re-optimize optpoints",
-        pick_optpoints_on,
-        t('Controlled by `PICK_OPTPOINTS_ON`. Extract candidate points and re-optimize them when needed.'),
-        "optpoints.traj / optpoints.xyz" if pick_optpoints_on else "",
-    )
-    render_workflow_preview_step(
-        6,
         "Vibration and thermo",
         do_vib,
         t('Controlled by `VIB_ON`. Calculate vibrational analysis and thermochemical corrections for batch targets.'),
         "*_vibsummary.txt / *_vib_*.xyz" if do_vib else "",
     )
     render_workflow_preview_step(
-        7,
+        6,
         "High-level energy refine",
         do_refine,
         (
@@ -2046,14 +2040,14 @@ def render_concat_workflow_preview_dialog(
         population_refinement_files(population_settings) if do_refine else "",
     )
     render_workflow_preview_step(
-        8,
+        7,
         "Cross-backend MLIP Delta E",
         bool(selected_cross_backend_models(cross_backend_settings)),
         t("PET-OMol evaluates the completed Primary OrbMol energy series, without replacing the original results."),
         "cross_backend.csv" if selected_cross_backend_models(cross_backend_settings) else "",
     )
     render_workflow_preview_step(
-        9,
+        8,
         "Figure and final logs",
         save_fig_on,
         t('Controlled by `SAVE_FIG_ON`. Save the profile figure and logs at the end.'),
@@ -2321,11 +2315,14 @@ def render_module_settings(
             key=irc_dx_min_key,
             **widget_default_kwargs(irc_dx_min_key, value=0.02),
         )
-        values["opt_optpoints_again_on"] = tail_cols[1].checkbox(
-            t('Re-optimize optpoints'),
-            key=optpoints_again_key,
-            **widget_default_kwargs(optpoints_again_key, value=False),
-        )
+        if include_initial_path_method:
+            values["opt_optpoints_again_on"] = tail_cols[1].checkbox(
+                t('Re-optimize optpoints'),
+                key=optpoints_again_key,
+                **widget_default_kwargs(optpoints_again_key, value=False),
+            )
+        else:
+            values["opt_optpoints_again_on"] = False
         values["fixed_atoms_text"] = st.text_input(
             "Fixed atoms",
             key=fixed_atoms_key,
@@ -3968,16 +3965,10 @@ def render_concat_submission(session: dict) -> None:
         st.markdown("**5. Extra Workflow Options**")
         extra_cols = st.columns(3)
         save_fig_key = f"{session_id}_cat_savefig"
-        pick_optpoints_key = f"{session_id}_cat_pick_optpoints"
         save_fig_on = extra_cols[0].checkbox(
             t('Save figures'),
             key=save_fig_key,
             **widget_default_kwargs(save_fig_key, value=True),
-        )
-        pick_optpoints_on = extra_cols[1].checkbox(
-            t('Extract optimized points (optpoints)'),
-            key=pick_optpoints_key,
-            **widget_default_kwargs(pick_optpoints_key, value=False),
         )
         cross_backend_settings = render_cross_backend_settings(
             f"{session_id}_cat",
@@ -4025,7 +4016,7 @@ def render_concat_submission(session: dict) -> None:
                 **population_settings,
                 **cross_backend_settings,
                 "save_fig_on": bool(save_fig_on),
-                "pick_optpoints_on": bool(pick_optpoints_on),
+                "pick_optpoints_on": False,
             },
         )
         st.success(t('Saved these settings as the session defaults.'))
@@ -4037,7 +4028,6 @@ def render_concat_submission(session: dict) -> None:
             do_opt=bool(do_opt),
             do_vib=bool(do_vib),
             do_refine=bool(do_refine),
-            pick_optpoints_on=bool(pick_optpoints_on),
             save_fig_on=bool(save_fig_on),
             population_settings=population_settings,
             cross_backend_settings=cross_backend_settings,
@@ -4213,7 +4203,7 @@ def render_concat_submission(session: dict) -> None:
         "INIT_PATH_METHOD": "CAT",
         "CONCAT_FILES": [path.name for path in cat_paths],
         "REFINE_INPUT_ON": bool(do_opt),
-        "PICK_OPTPOINTS_ON": bool(pick_optpoints_on),
+        "PICK_OPTPOINTS_ON": False,
         "SAVE_FIG_ON": bool(save_fig_on),
         "MULT": int(mult),
         "USE_SELLA_IN_OPT": bool(module_settings["use_sella_in_opt"]),

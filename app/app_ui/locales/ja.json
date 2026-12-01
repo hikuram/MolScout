@@ -113,6 +113,7 @@
   "Existing result CSV": "既存 result CSV",
   "Existing trajectory / XYZ": "既存 trajectory / XYZ",
   "Extract candidate points for TS optimization and downstream analysis from result.csv.": "TS optimization や後続解析に使う候補点を result.csv から抽出します。",
+  "For a single-frame input, TS optimization runs directly and saves one optimized optpoint, regardless of the optpoints option. IRC runs only after successful TS optimization.": "1フレーム入力では直接 TS optimization を行い、optpoints の設定にかかわらず最適化後の1構造を保存します。IRC は TS optimization の成功後にのみ実行します。",
   "Extract optimized points (optpoints)": "構造最適化点（optpoints）を抽出",
   "Failed to convert the trajectory to extxyz.": "extxyzへの変換に失敗しました。",
   "Figure refresh only redraws plots from an existing trajectory and CSV. Calculation stages are not run.": "figure refresh は既存 trajectory と CSV からプロットの再描画だけを行います。calculation stage は実行しません。",

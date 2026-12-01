@@ -25,11 +25,13 @@ After a path is available, MolScout evaluates the energy profile and extracts lo
 
 When enabled, transition-state optimization is performed with Sella-based routines. The workflow includes safeguards for coordinate-system issues in highly symmetric or nearly linear structures and can fall back to Cartesian coordinates when internal-coordinate setup is unreliable.
 
+When `INIT_PATH_SEARCH_ON=False` and the input contains exactly one structure, `TSOPT_ON=True` runs Sella directly on that structure. A converged result is saved as `lmax_0_tsopt.xyz` and a one-frame `optpoints/optpoints.traj` with `optpoints/result_optpoints.csv` (original frame ID 0), even if `PICK_OPTPOINTS_ON=False`. The original input/result CSV are retained separately. `OPT_OPTPOINTS_AGAIN_ON` is not applied to a direct TS, and VIB/refinement use its optimized coordinates. IRC is run only if enabled and the TS optimization succeeds. A nonconverged TS is not written as a successful TS artifact; the optimization trajectory and `*_tsopt_unconverged.xyz` remain available for inspection. Two endpoints alone still do not define an internal TS candidate.
+
 IRC calculations use the `AdaptiveIRC` extension. Step sizes are adjusted dynamically, and rollback is used when convergence failures indicate that the path has become unstable.
 
 ## 4. Vibrational analysis and thermochemistry
 
-Vibrational analysis calculates thermal corrections and free-energy terms for selected structures. Low-frequency artifacts are handled by applying a floor correction, and small imaginary modes can be treated as numerical noise rather than chemically meaningful transition-state modes.
+Vibrational analysis calculates thermal corrections and free-energy terms for selected structures. The existing 40 cm⁻¹ imaginary-frequency threshold is used as a numerical screening convention: a requested TS must have exactly one significant imaginary mode (>40 cm⁻¹ in magnitude), and a requested minimum must have none. Other counts invalidate thermochemical corrections (including HL//LL Gibbs energy), but the raw vibrational outputs and electronic-energy refinement remain available. Small imaginary modes are logged as warnings and treated as noise candidates using the existing positive-magnitude and mode-selection procedure. A single negative mode alone is not proof of correct TS connectivity. CAT keeps automatic classification for unoptimized frames, while structures subjected to minimum optimization are analyzed as expected minima. CAT never extracts optpoints or runs TSopt/IRC.
 
 The thermochemistry temperature and related options can be overridden per app job without editing `core/default_config.py`.
 
@@ -39,4 +41,4 @@ Optional refinement stages can evaluate selected structures with higher-level se
 
 ## 6. Finalization
 
-At the end of a run, MolScout updates the result CSV, writes log and timing information, records suggested follow-up inspections, and generates figures when enabled. The app validates the expected output files before marking a queued job as complete.
+At the end of a run, MolScout updates the result CSV, writes log and timing information, records suggested follow-up inspections, and generates figures when enabled. One-frame series have no reactant reference, so relative-to-reactant energy columns are blank; valid absolute values are plotted as markers. The app validates the expected output files before marking a queued job as complete. Inspect optimization and vibration warnings: a completed job is not proof of a valid saddle point.

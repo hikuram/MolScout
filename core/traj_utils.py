@@ -351,7 +351,7 @@ def write_energies(traj_name, csv_name=None, energy_recalc=False, previous_image
         df = df[cols_reorder]
         
     # Calculate relative energy vs reactant
-    if df["energy [kcal/mol]"].notna().any():
+    if len(df) > 1 and df["energy [kcal/mol]"].notna().any():
         ref = df.loc[0, "energy [kcal/mol]"]
         df["Delta E vs. reactant [kcal/mol]"] = df["energy [kcal/mol]"] - ref
     else:

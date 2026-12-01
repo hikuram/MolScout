@@ -195,6 +195,9 @@ def normalize_runtime_config(config: dict[str, Any]) -> dict[str, Any]:
         normalized["REFINE_INPUT_ON"] = False
     if method != "SCAN":
         normalized["SCAN_MF_ON"] = False
+    if input_mode(normalized) == "cat":
+        normalized.update({"PICK_OPTPOINTS_ON": False, "OPT_OPTPOINTS_AGAIN_ON": False,
+                           "TSOPT_ON": False, "IRC_ON": False})
     return normalized
 
 
@@ -317,6 +320,8 @@ def gui_defaults_from_config(config: dict[str, Any]) -> tuple[str, dict[str, obj
         values = {
             **common,
             **_copy_known_values(config, CONCAT_DEFAULT_KEY_MAP),
+            "pick_optpoints_on": False,
+            "opt_optpoints_again_on": False,
             "do_opt": bool(config.get("REFINE_INPUT_ON", False)),
             "do_vib": bool(config.get("VIB_ON", False)),
             "do_refine": bool(config.get("REFINE_ENERGY_ON", False)),

@@ -373,6 +373,14 @@ def process_local_maxima():
     log("Info", f"Extracting peaks from {g.I_TRAJ} ...")
     peak_files, g.PEAK_IDX = extract_peaks_from_traj(g.I_TRAJ, "lmax.xyz", prominence=0.01)
     log("Info", f"Detected {len(peak_files)} peak(s) including endpoints.")
+    single_input = not g.INIT_PATH_SEARCH_ON and len(df_new) == 1 and len(peak_files) == 1
+    direct_ts_mode = single_input and g.TSOPT_ON
+    direct_ts_file = None
+    if direct_ts_mode:
+        g.HIGHEST_PEAK_FILE = peak_files[0]
+        log("TS", "Single-frame input: direct TS optimization (no reactant reference).")
+    elif single_input and g.IRC_ON:
+        log("Warn", "Skipping IRC: single-frame input requires TSOPT_ON.")
 
     # Write CSV (accepts a pair of elements or lists)
     def write_result(column_name, value):
@@ -386,13 +394,12 @@ def process_local_maxima():
         except Exception as e:
             log("Warn", f"An error occurred while writing {g.R_CSV}: {e}")
 
-    # Sub-iteration 1: ignore endpoints.
-    # A one-point or two-point set has no internal TS-like point, so it should
-    # skip TSOPT/IRC and continue to downstream VIB/refinement processing.
+    # Sub-iteration 1: ignore endpoints except for an explicitly requested
+    # direct TS optimization of one input structure (not a generated path).
     irc_trajs_str = ""
     t_tsopt_irc_start = timepfc()
     for i, peak_file in enumerate(peak_files):
-        if i == 0 or i == len(peak_files) - 1:
+        if not direct_ts_mode and (i == 0 or i == len(peak_files) - 1):
             continue
 
         base_name = os.path.splitext(peak_file)[0]
@@ -402,23 +409,28 @@ def process_local_maxima():
         atoms.info["spin"] = g.MULT
 
         # == Run TS optimization ===================
+        tsopt_succeeded = False
         if g.TSOPT_ON:
             t_tsopt_start = timepfc()
             log("TS", f"Optimizing TS for {base_name} ...")
             try:
                 tsopt_img(base_name + ".xyz")
+                tsopt_succeeded = True
+                if direct_ts_mode:
+                    direct_ts_file = base_name + "_tsopt.xyz"
             except Exception as e:
                 log("Warn", f"TSopt failed for {base_name}: {e}")
             t_tsopt = timepfc() - t_tsopt_start
             write_result('time_TSopt [s]', t_tsopt)
-            log("TS", f"-> TS optimized in {t_tsopt:.2f} s")
+            status = "converged" if tsopt_succeeded else "not completed successfully"
+            log("TS", f"-> TS optimization {status} in {t_tsopt:.2f} s")
 
         # == Run IRC ===================
         if g.IRC_ON:
             target_xyz = base_name + "_tsopt.xyz"
             
-            if not os.path.exists(target_xyz):
-                log("Warn", f"Skipping IRC for {base_name} (Missing TS structure).")
+            if (g.TSOPT_ON and not tsopt_succeeded) or not os.path.exists(target_xyz):
+                log("Warn", f"Skipping IRC for {base_name} (No successful TS structure).")
                 write_result(['time_IRC [s]', 'deltaE_irc0 [kcal/mol]', 'deltaE_irc1 [kcal/mol]'], [None, None, None])
             else:
                 t_irc_start = timepfc()
@@ -453,7 +465,28 @@ def process_local_maxima():
 
     # Optional workflow: pick representative optimized points for thermochemistry.
     vib_files = peak_files
-    if g.PICK_OPTPOINTS_ON:
+    if direct_ts_mode:
+        if direct_ts_file is None:
+            g.PICK_OPTPOINTS_ON = False
+            log("Warn", "Direct TS optimization failed; skipping optpoints, VIB and refinement. "
+                "The original input and optimization diagnostics are retained.")
+            write_line(g.TIME_LOG_NAME, f"* Vibrations_Total      | {0.0:>12.2f} s  *\n")
+            write_line(g.TIME_LOG_NAME, f"* Refinement_Total      | {0.0:>12.2f} s  *\n")
+            return
+        # A direct TS result always has an evaluated one-frame optpoints pair.
+        # Preserve the original CSV/trajectory pair (input geometry), even when
+        # PICK_OPTPOINTS_ON was false in the requested configuration.
+        log("Info", "Direct TS: saving optimized structure to optpoints regardless of PICK_OPTPOINTS_ON; "
+            "OPT_OPTPOINTS_AGAIN_ON is not applied to this structure.")
+        vib_files, opt_indices = make_optpoints_traj(peak_files, direct_ts_file=direct_ts_file)
+        optpoints_csv = "optpoints/result_optpoints.csv"
+        write_energies("optpoints/optpoints.traj", csv_name=optpoints_csv,
+                       previous_image=opt_indices, energy_recalc=True)
+        df_new = pd.read_csv(optpoints_csv)
+        g.ORIG_R_CSV = g.R_CSV
+        g.R_CSV = optpoints_csv
+        g.PICK_OPTPOINTS_ON = True
+    elif g.PICK_OPTPOINTS_ON:
         if len(peak_files) < 2:
             log("Info", "Single-point trajectory detected. Bypassing PICK_OPTPOINTS_ON.")
             g.PICK_OPTPOINTS_ON = False
@@ -491,7 +524,7 @@ def process_local_maxima():
             t_vib_start = timepfc()
             log("Vib", f"Running vibrations for {base_name} ...")
             try:
-                is_ts_point = (i != 0 and i != len(vib_files) - 1)
+                is_ts_point = direct_ts_mode or (i != 0 and i != len(vib_files) - 1)
                 vib_result, energy_ll_vib_kcal, thermal_corr_G = vib_img(
                     base_name + ".xyz", is_ts=is_ts_point
                 )
@@ -527,8 +560,9 @@ def process_local_maxima():
             )
 
             # Reuse the correction from this exact vibrational calculation.
-            if thermal_corr_G is not None and energy_ref_kcal is not None:
-                G_refine_kcal = energy_ref_kcal + thermal_corr_G
+            if g.VIB_ON:
+                G_refine_kcal = (energy_ref_kcal + thermal_corr_G
+                                 if thermal_corr_G is not None and energy_ref_kcal is not None else None)
                 write_result('G_refine [kcal/mol] (HL//LL)', G_refine_kcal)
 
             log("Refine", f"-> Refinement finished in {t_refine:.2f} s")
@@ -1062,6 +1096,10 @@ def opt_sella_img(xyz_name: str) -> Atoms:
 def tsopt_img(xyz_name: str) -> Atoms:
     img = read(xyz_name)
     img_name = os.path.splitext(xyz_name)[0]
+    tsopt_file = img_name + "_tsopt.xyz"
+    # Do not reuse an older success artifact if the current attempt fails.
+    if os.path.exists(tsopt_file):
+        os.remove(tsopt_file)
     img.info["charge"] = g.CHARGE
     img.info["spin"] = g.MULT
     # --- Apply Constraints ---
@@ -1079,14 +1117,23 @@ def tsopt_img(xyz_name: str) -> Atoms:
         trajectory=img_name+'_tsopt.traj', logfile=img_name+"_tsopt.log"
     )
     # Apply strict convergence criterion for TS optimization
-    dyn.run(fmax=g.TSOPT_FMAX, steps=1000)
-    
-    write(img_name+"_tsopt.xyz", img)
+    converged = dyn.run(fmax=g.TSOPT_FMAX, steps=1000)
+    # ASE optimizers return a bool; also support Sella implementations that
+    # expose convergence only through converged(). Never assume None is success.
+    if converged is None:
+        converged = dyn.converged()
+
     images = read(img_name+"_tsopt.traj", index=':')
     traj_to_xyz(images, img_name+"_tsopt.traj.xyz")
-    log("I/O", f"Wrote {img_name}_tsopt files")
-    
     g.SUGGESTIONS.append(f"ase gui {g.CURRENT_DIR}/{img_name}_tsopt.traj")
+    if not converged:
+        last_file = img_name + "_tsopt_unconverged.xyz"
+        write(last_file, img)
+        img.calc = None
+        raise RuntimeError(f"TS optimization did not converge; saved {last_file}")
+
+    write(tsopt_file, img)
+    log("I/O", f"Wrote {img_name}_tsopt files")
     return img
 
 
@@ -1374,6 +1421,55 @@ def calc_floor_entropy_correction(vib_energies_eV: list, T: float, cutoff_cm1: f
     return delta_S
 
 
+# Preserve the original 40 cm^-1 automatic classification threshold as a
+# numerical screening convention, not proof of a chemically valid saddle point.
+def classify_vibration_modes(raw_vib_energies, is_ts, img_name):
+    """Return (expected TS role, excluded TS mode index), or None if invalid.
+
+    Vibrational energies are in eV. The raw summary and mode animations are
+    saved before this function is called; rejecting thermochemistry must not
+    discard the electronic energy or suppress single-point refinement.
+    """
+    threshold_cm1 = 40.0
+    if not np.all(np.isfinite(raw_vib_energies)):
+        log("Warn", f"{img_name}: Non-finite vibration modes; thermochemical corrections skipped.")
+        return None
+    imag_indices = [
+        idx for idx, e in enumerate(raw_vib_energies)
+        if abs(e.imag) > 1e-10 or e.real < -1e-10
+    ]
+    significant = [idx for idx in imag_indices
+                   if abs(raw_vib_energies[idx]) / units.invcm > threshold_cm1]
+    n_significant = len(significant)
+    def frequencies(indices):
+        return ", ".join(f"{abs(raw_vib_energies[i]) / units.invcm:.1f} i cm^-1" for i in indices)
+
+    if is_ts is None:
+        is_ts = n_significant == 1
+        log("Thermo", f"{img_name}: Automatic TS classification: {is_ts}; "
+            f"{n_significant} significant imaginary mode(s) (> {threshold_cm1:g} cm^-1).")
+    expected = 1 if is_ts else 0
+    if n_significant != expected:
+        log("Warn", f"{img_name}: Unexpected imaginary modes: expected={expected}, "
+            f"found={n_significant} (> {threshold_cm1:g} cm^-1); "
+            f"all imaginary modes: {frequencies(imag_indices) or 'none'}. "
+            "Thermochemical corrections skipped; inspect structure and normal modes.")
+        return None
+
+    ts_mode_index = significant[0] if is_ts else None
+    if is_ts:
+        log("Thermo", f"{img_name}: Removing TS imaginary mode: {frequencies([ts_mode_index])}.")
+    elif not imag_indices:
+        log("Thermo", f"{img_name}: No imaginary modes found (assuming local minimum).")
+
+    small = [idx for idx in imag_indices if idx != ts_mode_index]
+    if small:
+        log("Warn", f"{img_name}: {len(small)} small imaginary mode(s): {frequencies(small)}. "
+            f"Treating as low-frequency noise candidates (<= {threshold_cm1:g} cm^-1); "
+            "using positive magnitudes before mode selection. Inspect floppy modes/convergence.")
+    return is_ts, ts_mode_index
+
+
 # Run vibrations and thermodynamics
 def vib_img(xyz_name, is_ts=None):
     img = read(xyz_name)
@@ -1400,37 +1496,10 @@ def vib_img(xyz_name, is_ts=None):
 
         # --- Explicit mode selection before thermochemistry ---
 
-        # Threshold used only when is_ts is not provided by the caller.
-        ts_recognition_threshold_cm1 = 40.0
-
-        imag_indices = [
-            idx for idx, e in enumerate(raw_vib_energies)
-            if abs(e.imag) > 1e-10 or e.real < -1e-10
-        ]
-
-        ts_mode_index = None
-        ts_mode_cm1 = None
-        if imag_indices:
-            ts_mode_index = max(imag_indices, key=lambda idx: abs(raw_vib_energies[idx]))
-            ts_mode_cm1 = abs(raw_vib_energies[ts_mode_index]) / units.invcm
-
-        if is_ts is None:
-            is_ts = ts_mode_index is not None and ts_mode_cm1 > ts_recognition_threshold_cm1
-
-        if is_ts:
-            if ts_mode_index is not None:
-                log("Thermo", f"Removing TS imaginary mode before mode selection: {ts_mode_cm1:.1f} i cm^-1")
-                if len(imag_indices) > 1:
-                    log("Thermo", f"Treating {len(imag_indices)-1} additional imaginary mode(s) as low-frequency noise.")
-            else:
-                log("Thermo", "TS mode requested, but no imaginary mode was found.")
-                log("Thermo", "One extra low-frequency mode will be excluded by the TS mode count.")
-        else:
-            if ts_mode_index is None:
-                log("Thermo", "No imaginary modes found (Assuming local minimum).")
-            else:
-                log("Thermo", f"Largest imaginary mode ({ts_mode_cm1:.1f} i cm^-1) is not treated as a TS mode.")
-                log("Thermo", f"Treating all {len(imag_indices)} imaginary mode(s) as low-frequency noise.")
+        mode_selection = classify_vibration_modes(raw_vib_energies, is_ts, img_name)
+        if mode_selection is None:
+            return [None] * 6, g.EV_TO_KCAL_MOL * electronic_energy, None
+        is_ts, ts_mode_index = mode_selection
 
         # Convert all non-TS modes to positive magnitudes.
         vib_energies_all = []
@@ -1533,38 +1602,46 @@ def vib_img(xyz_name, is_ts=None):
         finally:
             img.calc = None
 
-def make_optpoints_traj(peak_files: List[str], out_traj: str = "optpoints/optpoints.traj") -> List[str]:
-    """
-    Build a reduced 3-point trajectory (start, highest TS-like peak, end) 
-    for downstream VIB/refinement jobs.
+def make_optpoints_traj(peak_files: List[str], out_traj: str = "optpoints/optpoints.traj",
+                        *, direct_ts_file: str | None = None) -> tuple[List[str], List[int]]:
+    """Build representative structures for downstream VIB/refinement.
+
+    Normally select the endpoints and highest peak. A successful direct TS
+    optimization explicitly supplies its final file and preserves frame ID 0.
     """
 
     out_dir = os.path.dirname(out_traj)
     if out_dir and not os.path.exists(out_dir):
         os.makedirs(out_dir, exist_ok=True)
 
-    if len(peak_files) < 2:
-        raise ValueError("peak_files must contain at least the two endpoints")
+    if direct_ts_file is not None:
+        if len(peak_files) != 1:
+            raise ValueError("direct_ts_file requires exactly one input structure")
+        middle_file = None
+        branch_plan = [(direct_ts_file, 0)]
+    else:
+        if len(peak_files) < 2:
+            raise ValueError("peak_files must contain at least the two endpoints")
 
-    start_file = peak_files[0]
-    end_file = peak_files[-1]
+        start_file = peak_files[0]
+        end_file = peak_files[-1]
     
-    middle_file = getattr(g, 'HIGHEST_PEAK_FILE', None)
+        middle_file = getattr(g, 'HIGHEST_PEAK_FILE', None)
 
-    # Ensure unique files and preserve sequential order based on frame index
-    def _get_idx(fname):
-        return int(os.path.splitext(fname)[0].split('_')[-1].split('.')[0])
+        # Ensure unique files and preserve sequential order based on frame index
+        def _get_idx(fname):
+            return int(os.path.splitext(fname)[0].split('_')[-1].split('.')[0])
 
-    branch_plan = [(start_file, _get_idx(start_file))]
+        branch_plan = [(start_file, _get_idx(start_file))]
     
-    if middle_file is not None and middle_file != start_file and middle_file != end_file:
-        branch_plan.append((middle_file, _get_idx(middle_file)))
+        if middle_file is not None and middle_file != start_file and middle_file != end_file:
+            branch_plan.append((middle_file, _get_idx(middle_file)))
         
-    if end_file != start_file:
-        branch_plan.append((end_file, _get_idx(end_file)))
+        if end_file != start_file:
+            branch_plan.append((end_file, _get_idx(end_file)))
         
-    # Sort by frame index to maintain trajectory direction
-    branch_plan.sort(key=lambda x: x[1])
+        # Sort by frame index to maintain trajectory direction
+        branch_plan.sort(key=lambda x: x[1])
     
     branch_indices = [prev_idx for _, prev_idx in branch_plan]
     
@@ -1578,7 +1655,7 @@ def make_optpoints_traj(peak_files: List[str], out_traj: str = "optpoints/optpoi
                 use_file = tsopt_file
         
         # Optimize again if requested
-        if g.OPT_OPTPOINTS_AGAIN_ON:
+        if direct_ts_file is None and g.OPT_OPTPOINTS_AGAIN_ON:
             if src_file == middle_file:
                 atoms = tsopt_img(use_file)
             else:
@@ -1614,37 +1691,48 @@ def make_optpoints_traj(peak_files: List[str], out_traj: str = "optpoints/optpoi
 def finalize_run():
     log("System", "Finalizing run and updating CSV files ...")
     csv_targets = []
-    if getattr(g, 'INIT_PATH_METHOD', '') == 'CAT':
+    if g.INIT_PATH_SEARCH_ON and getattr(g, 'INIT_PATH_METHOD', '') == 'CAT':
         # CAT processes every concatenated frame and does not run peak extraction,
         # so g.PEAK_IDX is intentionally undefined in this workflow.
         csv_targets.append((g.R_CSV, None))
     elif g.PICK_OPTPOINTS_ON and hasattr(g, 'ORIG_R_CSV'):
-        csv_targets.append((g.ORIG_R_CSV, g.PEAK_IDX))
+        csv_targets.append((g.ORIG_R_CSV, getattr(g, 'PEAK_IDX', None)))
         csv_targets.append((g.R_CSV, None))
     else:
-        csv_targets.append((g.R_CSV, g.PEAK_IDX))
+        csv_targets.append((g.R_CSV, getattr(g, 'PEAK_IDX', None)))
 
     for csv_file, peak_idx in csv_targets:
         if not os.path.exists(csv_file):
             continue
 
-        # Write relative energy (kcal/mol)
+        # No reaction-energy reference exists for a one-frame series.
         df = pd.read_csv(csv_file)
-        if g.VIB_ON:
+        if not getattr(g, 'PRESERVE_CSV_ON', False):
             try:
-                if df["E_0K [kcal/mol]"].notna().any():
-                    df["Delta E_0K vs. reactant [kcal/mol]"] = df["E_0K [kcal/mol]"] - df.loc[0, "E_0K [kcal/mol]"]
-                if df["H [kcal/mol]"].notna().any():
-                    df["Delta H vs. reactant [kcal/mol]"] = df["H [kcal/mol]"] - df.loc[0, "H [kcal/mol]"]
-                if df["G [kcal/mol]"].notna().any():
-                    df["Delta G vs. reactant [kcal/mol]"] = df["G [kcal/mol]"] - df.loc[0, "G [kcal/mol]"]
-                if "G_refine [kcal/mol] (HL//LL)" in df.columns and df["G_refine [kcal/mol] (HL//LL)"].notna().any():
-                    df["Delta G_refine vs. reactant [kcal/mol] (HL//LL)"] = df["G_refine [kcal/mol] (HL//LL)"] - df.loc[0, "G_refine [kcal/mol] (HL//LL)"]
-                df.to_csv(csv_file, index=False)
-                log("I/O", f"Updated {csv_file} with relative energies")
+                changed = False
+                if len(df) == 1:
+                    relative_columns = [c for c in df.columns
+                                        if c.startswith("Delta ") and " vs. reactant " in c]
+                    for col in relative_columns:
+                        df[col] = None
+                        changed = True
+                if g.VIB_ON:
+                    for source, relative in (
+                        ("E_0K [kcal/mol]", "Delta E_0K vs. reactant [kcal/mol]"),
+                        ("H [kcal/mol]", "Delta H vs. reactant [kcal/mol]"),
+                        ("G [kcal/mol]", "Delta G vs. reactant [kcal/mol]"),
+                        ("G_refine [kcal/mol] (HL//LL)", "Delta G_refine vs. reactant [kcal/mol] (HL//LL)"),
+                    ):
+                        if source in df.columns:
+                            values = pd.to_numeric(df[source], errors="coerce")
+                            df[relative] = values - values.iloc[0] if len(df) > 1 else None
+                            changed = True
+                if changed:
+                    df.to_csv(csv_file, index=False)
+                    log("I/O", f"Updated {csv_file} with relative energies")
             except Exception as e:
                 log("Warn", f"An error occurred while writing {csv_file}: {e}")
-        
+
         # plot
         if g.SAVE_FIG_ON:
             figname = f"fig_{os.path.splitext(os.path.basename(csv_file))[0]}.png"
@@ -1697,7 +1785,7 @@ def process_batch_frames():
         ]
 
     def refresh_relative_energies():
-        if "energy [kcal/mol]" not in df_new.columns or not df_new["energy [kcal/mol]"].notna().any():
+        if len(df_new) < 2 or "energy [kcal/mol]" not in df_new.columns or not df_new["energy [kcal/mol]"].notna().any():
             df_new["Delta E vs. reactant [kcal/mol]"] = None
             return
         ref = df_new.loc[0, "energy [kcal/mol]"]
@@ -1757,7 +1845,12 @@ def process_batch_frames():
                 t_vib_start = timepfc()
                 log("Vib", f"Running vibrations for {base_name} ...")
                 try:
-                    vib_result, energy_ll_vib_kcal, thermal_corr_G = vib_img(target_xyz)
+                    # Unoptimized CAT frames can be imported reference TSs.
+                    # An attempted minimum optimization must not be reclassified
+                    # as a TS merely because a significant imaginary mode remains.
+                    vib_result, energy_ll_vib_kcal, thermal_corr_G = vib_img(
+                        target_xyz, is_ts=False if target_xyz != frame_file else None
+                    )
                 except Exception as e:
                     log("Warn", f"Vibrations failed for {base_name}: {e}")
                     vib_result = [None] * 6
@@ -1792,8 +1885,9 @@ def process_batch_frames():
                 )
                 
                 # Reuse the correction from this exact vibrational calculation.
-                if thermal_corr_G is not None and energy_ref_kcal is not None:
-                    G_refine_kcal = energy_ref_kcal + thermal_corr_G
+                if g.VIB_ON:
+                    G_refine_kcal = (energy_ref_kcal + thermal_corr_G
+                                     if thermal_corr_G is not None and energy_ref_kcal is not None else None)
                     write_result('G_refine [kcal/mol] (HL//LL)', G_refine_kcal, idx)
 
     refresh_relative_energies()
@@ -1937,6 +2031,13 @@ if __name__ == '__main__':
     )
     if not refine_input_applicable:
         g.REFINE_INPUT_ON = False
+    if g.INIT_PATH_SEARCH_ON and initial_path_method == "CAT":
+        if g.PICK_OPTPOINTS_ON or g.OPT_OPTPOINTS_AGAIN_ON or g.TSOPT_ON or g.IRC_ON:
+            log("Info", "CAT: disabling inapplicable optpoints, TSopt and IRC settings.")
+        g.PICK_OPTPOINTS_ON = False
+        g.OPT_OPTPOINTS_AGAIN_ON = False
+        g.TSOPT_ON = False
+        g.IRC_ON = False
 
     validate_runtime_inputs()
 
