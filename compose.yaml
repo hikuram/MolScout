@@ -81,5 +81,30 @@ services:
     # Build-only service; the dispatcher creates a fresh container per job.
     command: ["python3", "-c", "print('Tauri worker image; use the dispatcher')"]
 
+  orbmol-worker:
+    image: molscout-orbmol:local
+    profiles: [worker-images]
+    build:
+      context: .
+      dockerfile: workers/Dockerfile.mlip
+      target: orbmol
+      args:
+        ORBMOL_REF: ${ORBMOL_REF:-main}
+        TORCH_VERSION: ${ORBMOL_TORCH_VERSION:-2.12.0}
+        TORCH_INDEX: ${ORBMOL_TORCH_INDEX:-https://download.pytorch.org/whl/cu130}
+    command: ["python3", "-c", "print('OrbMol worker image; use the dispatcher')"]
+
+  upet-worker:
+    image: molscout-upet:local
+    profiles: [worker-images]
+    build:
+      context: .
+      dockerfile: workers/Dockerfile.mlip
+      target: upet
+      args:
+        TORCH_VERSION: ${UPET_TORCH_VERSION:-2.12.0}
+        TORCH_INDEX: ${UPET_TORCH_INDEX:-https://download.pytorch.org/whl/cu130}
+    command: ["python3", "-c", "print('UPET worker image; use the dispatcher')"]
+
 volumes:
   molscout_postgres:

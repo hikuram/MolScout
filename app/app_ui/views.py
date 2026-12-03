@@ -56,6 +56,8 @@ from app_core.cross_backend_settings import (
     selected_models as selected_cross_backend_models,
 )
 from app_core.tauri_settings import DEFAULT_TAURI_SIZE, TAURI_SIZES, validate_tauri_job
+from app_core.backend_settings import (MLIP_METHODS, DEFAULT_UPET_SIZE, UPET_SIZES,
+    validate_upet_job, primary_specs, method_display, workflow_display)
 from app_core.population_settings import (
     POPULATION_UI_DEFAULTS,
     population_config_overrides,
@@ -64,6 +66,8 @@ from app_core.population_settings import (
 from app_core.queue_manager import (
     delete_job_from_queue,
     enqueue_job,
+    enqueue_jobs,
+    delete_job_record,
     queue_snapshot,
     remove_from_queue,
     reorder_queue_for_session,
@@ -250,6 +254,7 @@ METHOD_DEFAULTS = {
     "custom": DEFAULT_METHOD,
     "orbmol_version": DEFAULT_ORBMOL_VERSION,
     "tauri_size": DEFAULT_TAURI_SIZE,
+    "upet_size": DEFAULT_UPET_SIZE,
     "tauri_export_aux": True,
     "alpb_solvent": "None",
     "tblite": "hybrid",
@@ -450,6 +455,7 @@ def sync_workflow_dependent_state(session_id: str, preset: str) -> None:
     st.session_state[f"{session_id}_custom"] = DEFAULT_METHOD
     st.session_state[f"{session_id}_orbmol_version"] = DEFAULT_ORBMOL_VERSION
     st.session_state[f"{session_id}_tauri_size"] = DEFAULT_TAURI_SIZE
+    st.session_state[f"{session_id}_upet_size"] = DEFAULT_UPET_SIZE
     st.session_state[f"{session_id}_alpb_solvent"] = "None"
     st.session_state[f"{session_id}_tblite"] = "hybrid"
     st.session_state[f"{session_id}_tblite_accuracy"] = DEFAULT_TBLITE_ACCURACY
@@ -818,6 +824,7 @@ def write_uploaded_file(uploaded_file, target_dir: Path, filename: str) -> Path:
     target_dir.mkdir(parents=True, exist_ok=True)
     target_path = target_dir / safe_name(filename, fallback="input.xyz")
     with target_path.open("wb") as out:
+        uploaded_file.seek(0)
         shutil.copyfileobj(uploaded_file, out)
     return target_path
 
@@ -1797,6 +1804,12 @@ def render_method_live_controls(
             method_cols[2].selectbox("Tauri size", list(TAURI_SIZES), key=tauri_key,
                                      format_func=lambda size: size.upper())
             orbmol_version = st.session_state.get(orbmol_key, DEFAULT_ORBMOL_VERSION)
+        elif method == "upet-omol":
+            upet_key = f"{prefix}_upet_size"
+            st.session_state.setdefault(upet_key, DEFAULT_UPET_SIZE)
+            method_cols[2].selectbox("PET-OMol size", list(UPET_SIZES), key=upet_key,
+                                     format_func=lambda size: size.upper())
+            orbmol_version = st.session_state.get(orbmol_key, DEFAULT_ORBMOL_VERSION)
         else:
             orbmol_version = method_cols[2].selectbox(
                 "OrbMol version", ORBMOL_VERSION_OPTIONS, key=orbmol_key,
@@ -1813,6 +1826,10 @@ def render_method_live_controls(
         )
         if method == "so3lr-tauri":
             st.caption(t("Tauri worker: isolated molecules, FP64. Model weights: CC BY-NC 4.0. Inline DFT refinement and cross-worker evaluation are not yet available."))
+        if method == "upet-omol":
+            st.caption("PET-OMol Primary: vacuum, neutral singlets, conservative forces, FP64 (experimental).")
+        if method == "orbmol":
+            st.caption("Standalone calculations use the OrbMol worker; inline DFT/PET comparison uses the legacy environment until Phase 3.4/3.5.")
     return method, str(orbmol_version), str(alpb_solvent), is_orbmol and alpb_solvent != "None"
 
 
@@ -2641,7 +2658,8 @@ def render_queue_panel() -> None:
                     "session": item["session_id"],
                     "job_id": item["job_id"],
                     "status": job["status"],
-                    "workflow": job["workflow"],
+                    "method": method_display(job),
+                    "workflow": workflow_display(job),
                     "owner": job.get("owner_label", "anonymous"),
                     "job note": job.get("notes", ""),
                     "created_at": format_app_time(job.get("created_at", "")),
@@ -2707,7 +2725,7 @@ def render_job_detail(
     if show_summary:
         meta = st.columns(5)
         meta[0].metric("Status", job["status"])
-        meta[1].metric("Method", job.get("method", "-"))
+        meta[1].metric("Method", method_display(job))
         meta[2].metric("Charge", job.get("charge", 0))
         meta[3].metric("Created", format_app_time(job.get("created_at")))
         meta[4].metric(
@@ -2743,7 +2761,8 @@ def render_job_detail(
         )
         overrides = job.get("config_overrides", {})
         st.caption(
-            f"Model: {overrides.get('TAURI_SIZE', DEFAULT_TAURI_SIZE).upper() if job.get('method') == 'so3lr-tauri' else overrides.get('ORBMOL_VERSION', DEFAULT_ORBMOL_VERSION)} | "
+            f"Model: {method_display(job)} | "
+            f"Worker: {job.get('worker_kind', '-')} | "
             f"ALPB solvent: {overrides.get('ALPB_SOLVENT', DEFAULT_ALPB_SOLVENT)} | "
             f"TBLITE accuracy: {overrides.get('TBLITE_ACCURACY', DEFAULT_TBLITE_ACCURACY)}"
         )
@@ -3170,6 +3189,12 @@ def render_job_submission(session: dict) -> None:
         path_state_keys,
         force=path_reset_applied,
     )
+    if path_reset_applied:
+        for key in list(st.session_state.keys()):
+            if key.startswith(f"{session_id}_additional_primary_") or key in {
+                f"{session_id}_extra_orbmol_version", f"{session_id}_extra_tauri_size", f"{session_id}_extra_upet_size"
+            }:
+                st.session_state.pop(key, None)
     if path_reset_applied or not path_was_initialized:
         sync_submit_default_trackers(session_id, str(path_defaults["preset"]))
 
@@ -3334,6 +3359,25 @@ def render_job_submission(session: dict) -> None:
                 mf_scan_on=mf_scan_requested,
             )
 
+        additional_methods = []
+        extra_orbmol_version, extra_tauri_size, extra_upet_size = "v2", "l", "s"
+        if mode == "reactant_product" and not mf_scan_requested and method in MLIP_METHODS:
+            extra_key = f"{session_id}_additional_primary_{method}"
+            additional_methods = st.multiselect(
+                "Additional Primary methods (independent jobs)",
+                [m for m in MLIP_METHODS if m != method], key=extra_key,
+                help="Same structures and workflow settings; a separate queue job for each selected method. Additional methods are vacuum-only.")
+            if additional_methods:
+                variant_cols = st.columns(len(additional_methods))
+                for col, extra in zip(variant_cols, additional_methods):
+                    if extra == "orbmol":
+                        extra_orbmol_version = col.selectbox("Additional OrbMol version", ORBMOL_VERSION_OPTIONS, key=f"{session_id}_extra_orbmol_version")
+                    elif extra == "so3lr-tauri":
+                        extra_tauri_size = col.selectbox("Additional Tauri size", list(TAURI_SIZES), index=2, key=f"{session_id}_extra_tauri_size", format_func=str.upper)
+                    else:
+                        extra_upet_size = col.selectbox("Additional PET-OMol size", list(UPET_SIZES), key=f"{session_id}_extra_upet_size", format_func=str.upper)
+                st.caption(f"{1 + len(additional_methods)} independent Primary jobs. No inline refinement or cross-backend evaluation in multi-method mode.")
+
         preview_scan_indices: list[int] = []
         preview_scan_error: str | None = None
         if mode == "reactant_product":
@@ -3427,9 +3471,10 @@ def render_job_submission(session: dict) -> None:
         population_settings = render_population_output_settings(session_id)
         tauri_prefix = session_id
         tauri_size = str(st.session_state.get(f"{tauri_prefix}_tauri_size", DEFAULT_TAURI_SIZE))
+        upet_size = str(st.session_state.get(f"{tauri_prefix}_upet_size", DEFAULT_UPET_SIZE))
         aux_key = f"{tauri_prefix}_tauri_export_aux"
         tauri_export_aux = st.checkbox(t("Export Tauri observables (selected trajectories, extxyz + CSV)"),
-            key=aux_key, disabled=method != "so3lr-tauri", **widget_default_kwargs(aux_key, value=True))
+            key=aux_key, disabled=method != "so3lr-tauri" and "so3lr-tauri" not in additional_methods, **widget_default_kwargs(aux_key, value=True))
 
         st.markdown("**6. Extra Workflow Options**")
         extra_cols = st.columns(3)
@@ -3493,6 +3538,7 @@ def render_job_submission(session: dict) -> None:
                 "custom": st.session_state.get(f"{session_id}_custom", method),
                 "orbmol_version": orbmol_version,
                 "tauri_size": tauri_size,
+                "upet_size": upet_size,
                 "tauri_export_aux": bool(tauri_export_aux),
                 "alpb_solvent": st.session_state.get(f"{session_id}_alpb_solvent", alpb_solvent),
                 "tblite": tblite_method,
@@ -3564,6 +3610,21 @@ def render_job_submission(session: dict) -> None:
         if mf_scan_active
         else "orbmol+alpb" if method == "orbmol" and alpb_solvent != "None" else method
     )
+    specs = primary_specs(method, additional_methods, orbmol_version=orbmol_version,
+        tauri_size=tauri_size, upet_size=upet_size, alpb_solvent=alpb_solvent,
+        extra_orbmol_version=extra_orbmol_version, extra_tauri_size=extra_tauri_size, extra_upet_size=extra_upet_size)
+    if mf_scan_active:
+        specs = [(effective_method, specs[0][1])]
+    if additional_methods and (not do_path or do_refine or selected_cross_backend_models(cross_backend_settings)):
+        errors.append("Multiple Primary methods require Initial Path, without inline DFT refinement or cross-backend evaluation (Phase 3.4/3.5 pending).")
+    for candidate, overrides in specs:
+        try:
+            if candidate == "so3lr-tauri":
+                validate_tauri_job({**overrides, "TAURI_EXPORT_AUX": bool(tauri_export_aux)}, refine=bool(do_refine))
+            if candidate == "upet-omol":
+                validate_upet_job({**overrides, "MULT": int(mult), **cross_backend_overrides}, charge=int(charge), refine=bool(do_refine))
+        except ValueError as exc:
+            errors.append(str(exc))
     if effective_method == "so3lr-tauri":
         try:
             validate_tauri_job({"TAURI_SIZE": tauri_size, "TAURI_EXPORT_AUX": bool(tauri_export_aux)}, refine=bool(do_refine))
@@ -3743,178 +3804,193 @@ def render_job_submission(session: dict) -> None:
         )
         return
 
-    job = create_job(session_id=session_id, owner_label=owner_label, workflow=preset)
-    job["charge"] = int(charge)
-    job["method"] = effective_method
-    job["result_name"] = result_name
-    job["notes"] = note
-    job["script_name"] = workflow_script_name(preset)
+    staged_jobs = []
+    created_jobs = []
+    try:
+        for candidate_method, candidate_overrides in specs:
+            job = create_job(session_id=session_id, owner_label=owner_label, workflow=preset)
+            created_jobs.append(job)
+            job["charge"] = int(charge)
+            job["method"] = candidate_method
+            job["result_name"] = result_name
+            job["notes"] = note
+            job["script_name"] = workflow_script_name(preset)
     
-    job["workflow_steps"] = {
-        "initial_path": do_path,
-        "ts_opt": do_ts,
-        "irc": do_irc,
-        "vib": do_vib,
-        "refine": do_refine
-    }
-    job["temperature"] = float(temp)
-    job["mult"] = int(mult)
-    job["tblite_method"] = tblite_method
-    job["config_overrides"] = {
-        "ORBMOL_VERSION": str(orbmol_version),
-        "TAURI_SIZE": tauri_size,
-        "TAURI_RELEASE": "2606",
-        "TAURI_LR_CUTOFF": 100.0,
-        "TAURI_EXPORT_AUX": bool(tauri_export_aux),
-        "ALPB_SOLVENT": str(alpb_solvent),
-        "TBLITE_ACCURACY": float(tblite_accuracy),
-        "INIT_PATH_METHOD": module_settings["init_path_method"],
-        "REFINE_INPUT_ON": bool(refine_input_on),
-        "PICK_OPTPOINTS_ON": bool(pick_optpoints_on),
-        "SAVE_FIG_ON": bool(save_fig_on),
-        "MULT": int(mult),
-        "NMOVE": int(module_settings["nmove"]),
-        "UPDATE_TEVAL": bool(module_settings["update_teval"]),
-        "DMF_CONVERGENCE": str(module_settings["dmf_convergence"]),
-        "NEB_IMAGES": int(module_settings["neb_images"]),
-        "NEB_SPRING_CONSTANT": float(module_settings["neb_spring_constant"]),
-        "NEB_CLIMB": bool(module_settings["neb_climb"]),
-        "SCAN_TYPE": str(module_settings["scan_type"]),
-        "SCAN_INDICES": scan_indices,
-        "SCAN_START_VAL": resolved_scan_settings["scan_start_val"],
-        "SCAN_END_VAL": float(resolved_scan_settings["scan_end_val"]),
-        "SCAN_STEPS": int(resolved_scan_settings["scan_steps"]),
-        "SCAN_MF_ON": bool(mf_scan_active),
-        "SCAN_MF_INTERVAL": int(module_settings.get("scan_mf_interval", 2)),
-        "SCAN_MF_MLIP_CALC_TYPE": (
-            "orbmol+alpb" if mf_scan_active and alpb_solvent != "None" else "orbmol"
-        ),
-        "USE_SELLA_IN_OPT": bool(module_settings["use_sella_in_opt"]),
-        "SELLA_INTERNAL_AUTO": bool(module_settings["sella_internal_auto"]),
-        "SELLA_INTERNAL": bool(module_settings["sella_internal"]),
-        "IRC_DX_INIT": float(module_settings["irc_dx_init"]),
-        "IRC_DX_MAX": float(module_settings["irc_dx_max"]),
-        "IRC_DX_MIN": float(module_settings["irc_dx_min"]),
-        "OPT_FMAX": float(module_settings["opt_fmax"]),
-        "TSOPT_FMAX": float(module_settings["tsopt_fmax"]),
-        "REFINE_CALC_TYPE": str(module_settings["refine_calc_type"]),
-        "OPT_OPTPOINTS_AGAIN_ON": bool(module_settings["opt_optpoints_again_on"]),
-        "FIXED_ATOMS": fixed_atoms,
-        **population_overrides,
-        **cross_backend_overrides,
-    }
+            job["workflow_steps"] = {
+                "initial_path": do_path,
+                "ts_opt": do_ts,
+                "irc": do_irc,
+                "vib": do_vib,
+                "refine": do_refine
+            }
+            job["temperature"] = float(temp)
+            job["mult"] = int(mult)
+            job["tblite_method"] = tblite_method
+            job["config_overrides"] = {
+                "ORBMOL_VERSION": str(orbmol_version),
+                "TAURI_SIZE": tauri_size,
+                "UPET_SIZE": upet_size,
+                "TAURI_RELEASE": "2606",
+                "TAURI_LR_CUTOFF": 100.0,
+                "TAURI_EXPORT_AUX": bool(tauri_export_aux),
+                "ALPB_SOLVENT": str(alpb_solvent),
+                "TBLITE_ACCURACY": float(tblite_accuracy),
+                "INIT_PATH_METHOD": module_settings["init_path_method"],
+                "REFINE_INPUT_ON": bool(refine_input_on),
+                "PICK_OPTPOINTS_ON": bool(pick_optpoints_on),
+                "SAVE_FIG_ON": bool(save_fig_on),
+                "MULT": int(mult),
+                "NMOVE": int(module_settings["nmove"]),
+                "UPDATE_TEVAL": bool(module_settings["update_teval"]),
+                "DMF_CONVERGENCE": str(module_settings["dmf_convergence"]),
+                "NEB_IMAGES": int(module_settings["neb_images"]),
+                "NEB_SPRING_CONSTANT": float(module_settings["neb_spring_constant"]),
+                "NEB_CLIMB": bool(module_settings["neb_climb"]),
+                "SCAN_TYPE": str(module_settings["scan_type"]),
+                "SCAN_INDICES": scan_indices,
+                "SCAN_START_VAL": resolved_scan_settings["scan_start_val"],
+                "SCAN_END_VAL": float(resolved_scan_settings["scan_end_val"]),
+                "SCAN_STEPS": int(resolved_scan_settings["scan_steps"]),
+                "SCAN_MF_ON": bool(mf_scan_active),
+                "SCAN_MF_INTERVAL": int(module_settings.get("scan_mf_interval", 2)),
+                "SCAN_MF_MLIP_CALC_TYPE": (
+                    "orbmol+alpb" if mf_scan_active and alpb_solvent != "None" else "orbmol"
+                ),
+                "USE_SELLA_IN_OPT": bool(module_settings["use_sella_in_opt"]),
+                "SELLA_INTERNAL_AUTO": bool(module_settings["sella_internal_auto"]),
+                "SELLA_INTERNAL": bool(module_settings["sella_internal"]),
+                "IRC_DX_INIT": float(module_settings["irc_dx_init"]),
+                "IRC_DX_MAX": float(module_settings["irc_dx_max"]),
+                "IRC_DX_MIN": float(module_settings["irc_dx_min"]),
+                "OPT_FMAX": float(module_settings["opt_fmax"]),
+                "TSOPT_FMAX": float(module_settings["tsopt_fmax"]),
+                "REFINE_CALC_TYPE": str(module_settings["refine_calc_type"]),
+                "OPT_OPTPOINTS_AGAIN_ON": bool(module_settings["opt_optpoints_again_on"]),
+                "FIXED_ATOMS": fixed_atoms,
+                **population_overrides,
+                **cross_backend_overrides,
+            }
 
-    job_root = job_dir(session_id, job["job_id"])
-    input_root = job_root / "inputs"
-    output_dir = job_root / "run_output"
-    pyscf_config_path = job_root / "pyscf_config.json"
-    pyscf_config_path.write_text(json.dumps(session.get("pyscf_config", default_pyscf_config()), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    job["config_overrides"]["PYSCF_CONFIG_FILE"] = str(pyscf_config_path)
+            job["config_overrides"].update(candidate_overrides)
+            job["config_overrides"]["CALC_TYPE"] = candidate_method
+            job_root = job_dir(session_id, job["job_id"])
+            input_root = job_root / "inputs"
+            output_dir = job_root / "run_output"
+            pyscf_config_path = job_root / "pyscf_config.json"
+            pyscf_config_path.write_text(json.dumps(session.get("pyscf_config", default_pyscf_config()), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            job["config_overrides"]["PYSCF_CONFIG_FILE"] = str(pyscf_config_path)
 
-    reactant_path = product_path = input_path = result_path = None
-    manifest_inputs: list[dict[str, str]] = []
-    if mode == "reactant_product":
-        if source_mode == t('Upload new files'):
-            reactant_path = write_uploaded_file(reactant_file, input_root, reactant_file.name or "reactant.xyz")
-            manifest_inputs.append(manifest_input(
-                role="reactant",
-                original_name=reactant_file.name or "reactant.xyz",
-                stored_path=reactant_path,
-                job_root=job_root,
-            ))
-            if product_file is not None:
-                product_path = write_uploaded_file(product_file, input_root, product_file.name or "product.xyz")
-                manifest_inputs.append(manifest_input(
-                    role="product",
-                    original_name=product_file.name or "product.xyz",
-                    stored_path=product_path,
-                    job_root=job_root,
-                ))
-        else:
-            sample_reactant, sample_product = sample_case_files(sample_case or "")
-            reactant_path = copy_source_file(sample_reactant, input_root, "reactant.xyz")
-            manifest_inputs.append(manifest_input(
-                role="reactant",
-                original_name=sample_reactant.name,
-                stored_path=reactant_path,
-                job_root=job_root,
-            ))
-            if sample_product is not None:
-                product_path = copy_source_file(sample_product, input_root, "product.xyz")
-                manifest_inputs.append(manifest_input(
-                    role="product",
-                    original_name=sample_product.name,
-                    stored_path=product_path,
-                    job_root=job_root,
-                ))
+            reactant_path = product_path = input_path = result_path = None
+            manifest_inputs: list[dict[str, str]] = []
+            if mode == "reactant_product":
+                if source_mode == t('Upload new files'):
+                    reactant_path = write_uploaded_file(reactant_file, input_root, reactant_file.name or "reactant.xyz")
+                    manifest_inputs.append(manifest_input(
+                        role="reactant",
+                        original_name=reactant_file.name or "reactant.xyz",
+                        stored_path=reactant_path,
+                        job_root=job_root,
+                    ))
+                    if product_file is not None:
+                        product_path = write_uploaded_file(product_file, input_root, product_file.name or "product.xyz")
+                        manifest_inputs.append(manifest_input(
+                            role="product",
+                            original_name=product_file.name or "product.xyz",
+                            stored_path=product_path,
+                            job_root=job_root,
+                        ))
+                else:
+                    sample_reactant, sample_product = sample_case_files(sample_case or "")
+                    reactant_path = copy_source_file(sample_reactant, input_root, "reactant.xyz")
+                    manifest_inputs.append(manifest_input(
+                        role="reactant",
+                        original_name=sample_reactant.name,
+                        stored_path=reactant_path,
+                        job_root=job_root,
+                    ))
+                    if sample_product is not None:
+                        product_path = copy_source_file(sample_product, input_root, "product.xyz")
+                        manifest_inputs.append(manifest_input(
+                            role="product",
+                            original_name=sample_product.name,
+                            stored_path=product_path,
+                            job_root=job_root,
+                        ))
         
-        job["inputs"] = [str(reactant_path)]
-        if product_path:
-            job["inputs"].append(str(product_path))
-    elif mode == "single_input":
-        if source_mode == t('Upload new files'):
-            input_path = write_uploaded_file(input_file, input_root, input_file.name or "input.traj")
-            original_input_name = input_file.name or "input.traj"
-        else:
-            input_path = copy_source_file(existing_input, input_root, existing_input.name)
-            original_input_name = existing_input.name
-        manifest_inputs.append(manifest_input(
-            role="input",
-            original_name=original_input_name,
-            stored_path=input_path,
-            job_root=job_root,
-        ))
-        job["inputs"] = [str(input_path)]
-    else:
-        if source_mode == t('Upload new files'):
-            input_path = write_uploaded_file(input_file, input_root, input_file.name or "input.traj")
-            result_path = write_uploaded_file(result_file, output_dir, result_name)
-            original_input_name = input_file.name or "input.traj"
-        else:
-            input_path = copy_source_file(existing_input, input_root, existing_input.name)
-            result_path = copy_source_file(existing_result, output_dir, result_name)
-            original_input_name = existing_input.name
-        manifest_inputs.append(manifest_input(
-            role="input",
-            original_name=original_input_name,
-            stored_path=input_path,
-            job_root=job_root,
-        ))
-        job["inputs"] = [str(input_path), str(result_path)]
+                job["inputs"] = [str(reactant_path)]
+                if product_path:
+                    job["inputs"].append(str(product_path))
+            elif mode == "single_input":
+                if source_mode == t('Upload new files'):
+                    input_path = write_uploaded_file(input_file, input_root, input_file.name or "input.traj")
+                    original_input_name = input_file.name or "input.traj"
+                else:
+                    input_path = copy_source_file(existing_input, input_root, existing_input.name)
+                    original_input_name = existing_input.name
+                manifest_inputs.append(manifest_input(
+                    role="input",
+                    original_name=original_input_name,
+                    stored_path=input_path,
+                    job_root=job_root,
+                ))
+                job["inputs"] = [str(input_path)]
+            else:
+                if source_mode == t('Upload new files'):
+                    input_path = write_uploaded_file(input_file, input_root, input_file.name or "input.traj")
+                    result_path = write_uploaded_file(result_file, output_dir, result_name)
+                    original_input_name = input_file.name or "input.traj"
+                else:
+                    input_path = copy_source_file(existing_input, input_root, existing_input.name)
+                    result_path = copy_source_file(existing_result, output_dir, result_name)
+                    original_input_name = existing_input.name
+                manifest_inputs.append(manifest_input(
+                    role="input",
+                    original_name=original_input_name,
+                    stored_path=input_path,
+                    job_root=job_root,
+                ))
+                job["inputs"] = [str(input_path), str(result_path)]
 
-    stdout_log = job_root / "stdout.log"
-    job["output_dir"] = str(output_dir)
-    job["stdout_log"] = str(stdout_log)
-    job["command"] = build_command(
-        workflow=preset,
-        script_name=job["script_name"],
-        output_dir=output_dir,
-        charge=job["charge"],
-        method=job["method"],
-        result_name=job["result_name"],
-        reactant_path=reactant_path,
-        product_path=product_path,
-        input_path=input_path,
-        workflow_steps=job["workflow_steps"],
-        temperature=job["temperature"],
-        tblite_method=job["tblite_method"],
-        config_overrides=job["config_overrides"],
-    )
-    manifest_path = write_job_manifest(
-        job,
-        submission_source="gui",
-        config_original_name=None,
-        config_stored_path=job_root / "submitted_config.json",
-        inputs=manifest_inputs,
-    )
-    job["manifest_path"] = str(manifest_path)
-    save_job(job)
-    enqueue_job(job)
+            stdout_log = job_root / "stdout.log"
+            job["output_dir"] = str(output_dir)
+            job["stdout_log"] = str(stdout_log)
+            job["command"] = build_command(
+                workflow=preset,
+                script_name=job["script_name"],
+                output_dir=output_dir,
+                charge=job["charge"],
+                method=job["method"],
+                result_name=job["result_name"],
+                reactant_path=reactant_path,
+                product_path=product_path,
+                input_path=input_path,
+                workflow_steps=job["workflow_steps"],
+                temperature=job["temperature"],
+                tblite_method=job["tblite_method"],
+                config_overrides=job["config_overrides"],
+            )
+            manifest_path = write_job_manifest(
+                job,
+                submission_source="gui",
+                config_original_name=None,
+                config_stored_path=job_root / "submitted_config.json",
+                inputs=manifest_inputs,
+            )
+            job["manifest_path"] = str(manifest_path)
+            save_job(job)
+            staged_jobs.append(job)
+    except Exception as exc:
+        # None of these records has been published to the queue yet.
+        for created in created_jobs:
+            try:
+                delete_job_record(session_id, created["job_id"])
+            except Exception as cleanup_exc:
+                st.warning(f"Could not remove draft {created['job_id']}: {cleanup_exc}")
+        st.error(f"Job staging failed: {exc}")
+        return
+    enqueue_jobs(staged_jobs)
     ensure_worker_running()
-    st.success(tf(
-        "Job `{job_id}` added to the queue.",
-        job_id=job["job_id"],
-    ))
+    st.success("Added to queue: " + ", ".join(f"{job['job_id']} ({method_display(job)})" for job in staged_jobs))
 
 
 def render_concat_submission(session: dict) -> None:
@@ -4012,6 +4088,7 @@ def render_concat_submission(session: dict) -> None:
         population_settings = render_population_output_settings(f"{session_id}_cat")
         tauri_prefix = f"{session_id}_cat"
         tauri_size = str(st.session_state.get(f"{tauri_prefix}_tauri_size", DEFAULT_TAURI_SIZE))
+        upet_size = str(st.session_state.get(f"{tauri_prefix}_upet_size", DEFAULT_UPET_SIZE))
         aux_key = f"{tauri_prefix}_tauri_export_aux"
         tauri_export_aux = st.checkbox(t("Export Tauri observables (selected trajectories, extxyz + CSV)"),
             key=aux_key, disabled=method != "so3lr-tauri", **widget_default_kwargs(aux_key, value=True))
@@ -4059,6 +4136,7 @@ def render_concat_submission(session: dict) -> None:
                 "custom": st.session_state.get(f"{session_id}_cat_custom", method),
                 "orbmol_version": orbmol_version,
                 "tauri_size": tauri_size,
+                "upet_size": upet_size,
                 "tauri_export_aux": bool(tauri_export_aux),
                 "alpb_solvent": alpb_solvent,
                 "tblite": tblite_method,
@@ -4111,6 +4189,11 @@ def render_concat_submission(session: dict) -> None:
     if not result_name.endswith(".csv"):
         errors.append(t('Result CSV name must end with `.csv`.'))
     effective_method = "orbmol+alpb" if method == "orbmol" and alpb_solvent != "None" else method
+    if effective_method == "upet-omol":
+        try:
+            validate_upet_job({"UPET_SIZE": upet_size, "MULT": int(mult), "ALPB_SOLVENT": alpb_solvent, **cross_backend_overrides}, charge=int(charge), refine=bool(do_refine))
+        except ValueError as exc:
+            errors.append(str(exc))
     if effective_method == "so3lr-tauri":
         try:
             validate_tauri_job({"TAURI_SIZE": tauri_size, "TAURI_EXPORT_AUX": bool(tauri_export_aux)}, refine=bool(do_refine))
@@ -4265,6 +4348,7 @@ def render_concat_submission(session: dict) -> None:
     job["config_overrides"] = {
         "ORBMOL_VERSION": str(orbmol_version),
         "TAURI_SIZE": tauri_size,
+        "UPET_SIZE": upet_size,
         "TAURI_RELEASE": "2606",
         "TAURI_LR_CUTOFF": 100.0,
         "TAURI_EXPORT_AUX": bool(tauri_export_aux),
@@ -4357,6 +4441,9 @@ def render_session_jobs(session: dict) -> None:
             df[col] = ""
 
     display_df = df[["job_id", "workflow", "status", "created_at", "notes"]].copy()
+    display_df["workflow"] = [workflow_display(job) for job in jobs]
+    display_df.insert(1, "method", [method_display(job) for job in jobs])
+    st.caption("Workflow: I = Initial Path, T = TSopt, R = IRC, V = Vibration/Thermo, E = Energy Refinement; - = disabled")
     display_df["created_at"] = display_df["created_at"].map(format_app_time)
 
     st.markdown(t('### Select jobs to inspect'))
@@ -4374,6 +4461,7 @@ def render_session_jobs(session: dict) -> None:
         height=250,
         column_config={
             "job_id": "Job ID",
+            "method": "Method",
             "workflow": "Workflow",
             "status": "Status",
             "created_at": "Created",
@@ -4500,7 +4588,7 @@ def render_session_jobs(session: dict) -> None:
             target_job = refreshed
             jobs[target_index] = refreshed
 
-    st.markdown(f"#### :material/visibility: {target_job['job_id']} | {target_job['workflow']} | {target_job['status']}")
+    st.markdown(f"#### :material/visibility: {target_job['job_id']} | {method_display(target_job)} | {workflow_display(target_job)} | {target_job['status']}")
     render_job_detail(session["session_id"], target_job, jobs, target_index)
 
 

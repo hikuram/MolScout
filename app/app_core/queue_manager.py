@@ -19,22 +19,22 @@ def queue_snapshot() -> dict:
 
 
 def enqueue_job(job: dict) -> dict:
-    def mutator(state: dict):
-        key = queue_key(job["session_id"], job["job_id"])
-        state["jobs"] = [item for item in state["jobs"] if item.get("queue_key") != key]
-        job["status"] = "queued"
-        save_job(job)
-        state["jobs"].append(
-            {
-                "queue_key": key,
-                "job_id": job["job_id"],
-                "session_id": job["session_id"],
-                "status": "queued",
-                "queued_at": now_iso(),
-            }
-        )
-        return state
+    return enqueue_jobs([job])
 
+
+def enqueue_jobs(jobs: list[dict]) -> dict:
+    """Publish a group of independently staged jobs in one queue mutation."""
+    def mutator(state: dict):
+        keys = [queue_key(job["session_id"], job["job_id"]) for job in jobs]
+        if len(set(keys)) != len(keys) or state.get("running_job_id") in keys:
+            raise ValueError("Duplicate or already running job in submission")
+        state["jobs"] = [item for item in state["jobs"] if item.get("queue_key") not in keys]
+        for key, job in zip(keys, jobs):
+            job["status"] = "queued"
+            save_job(job)
+            state["jobs"].append({"queue_key": key, "job_id": job["job_id"],
+                "session_id": job["session_id"], "status": "queued", "queued_at": now_iso()})
+        return state
     return mutate_queue_state(mutator)
 
 

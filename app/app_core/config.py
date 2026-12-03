@@ -51,7 +51,7 @@ WORKFLOW_LABELS = {
     },
 }
 
-METHOD_OPTIONS = ["so3lr-tauri", "orbmol", "orbmol+alpb", "pyscf", "pyscf_high", "custom"]
+METHOD_OPTIONS = ["so3lr-tauri", "orbmol", "upet-omol", "orbmol+alpb", "pyscf", "pyscf_high", "custom"]
 ORBMOL_VERSION_OPTIONS = ["v2", "v1"]
 DEFAULT_METHOD = "so3lr-tauri"
 DEFAULT_ORBMOL_VERSION = str(_load_core_default("ORBMOL_VERSION", "v2"))

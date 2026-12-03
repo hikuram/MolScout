@@ -399,35 +399,37 @@ def workflow_script_name(workflow: str) -> str:
 
 
 def start_job_process(job: dict) -> dict:
+    if job.get("status") in {"running", "cancel_requested"}:
+        return job  # prevent duplicate queue admission after a restart
+    local_request = None
     if os.environ.get("MOLSCOUT_EXECUTION_MODE") == "container":
         from .worker_contract import REQUEST, STATUS, CANCEL, atomic_json, make_request
         root = Path(job["stdout_log"]).parent
-        if job.get("execution_mode") == "container" and job.get("status") in {"running", "cancel_requested"}:
-            return job  # a previous queue admission may have committed the job before queue state
         try:
             request = make_request(job, root)
-            if request["worker"] == "tauri":
-                from .tauri_settings import validate_tauri_job
-                cfg = read_json(root / request["arguments"]["config"], {}) if request["arguments"]["config"] else {}
-                validate_tauri_job(cfg, refine=bool(cfg.get("REFINE_ENERGY_ON", request["arguments"]["refine"])))
         except (Exception, SystemExit) as exc:
             job.update(status="failed", completion_reason="invalid_worker_request", status_message=str(exc), finished_at=now_iso(), queue_position=None)
             save_job(job)
             return job
-        for filename in (STATUS, CANCEL):
-            (root / filename).unlink(missing_ok=True)
-        Path(job["stdout_log"]).write_text("Waiting for container dispatcher.\n", encoding="utf-8")
-        job.update(execution_mode="container", execution_request_id=request["request_id"],
-                   worker_kind=request["worker"], pid=None, process_group_id=None,
-                   status="running", started_at=now_iso(), exit_code=None,
-                   runtime_status_file=str(root / STATUS), exit_code_file=None,
-                   completion_reason="", status_message="Waiting for container dispatcher.",
-                   cancel_requested_at=None, force_kill_sent_at=None)
-        # Persist the job before publishing the request; the DB and filesystem
-        # cannot form one atomic transaction. A missing request fails closed.
-        save_job(job)
-        atomic_json(root / REQUEST, request)
-        return job
+        if request["worker"] == "main":
+            # The same contract/provenance is used; Dispatcher ignores main requests.
+            atomic_json(root / REQUEST, request)
+            local_request = request
+        else:
+            for filename in (STATUS, CANCEL):
+                (root / filename).unlink(missing_ok=True)
+            Path(job["stdout_log"]).write_text("Waiting for container dispatcher.\n", encoding="utf-8")
+            job.update(execution_mode="container", execution_request_id=request["request_id"],
+                       worker_kind=request["worker"], pid=None, process_group_id=None,
+                       status="running", started_at=now_iso(), exit_code=None,
+                       runtime_status_file=str(root / STATUS), exit_code_file=None,
+                       completion_reason="", status_message="Waiting for container dispatcher.",
+                       cancel_requested_at=None, force_kill_sent_at=None)
+            # Persist the job before publishing the request; the DB and filesystem
+            # cannot form one atomic transaction. A missing request fails closed.
+            save_job(job)
+            atomic_json(root / REQUEST, request)
+            return job
     stdout_log = Path(job["stdout_log"])
     exit_code_file = stdout_log.with_suffix(".exit")
     runtime_status_file = runtime_status_path_for(stdout_log)
@@ -436,7 +438,13 @@ def start_job_process(job: dict) -> dict:
     if runtime_status_file.exists():
         runtime_status_file.unlink()
 
-    command_str = shlex.join(job["command"])
+    command = job["command"]
+    if local_request is not None:
+        command = [sys.executable, "-m", "app_core.container_worker", str(stdout_log.parent)]
+    command_str = shlex.join(command)
+    env = build_env()
+    if local_request is not None:
+        env["MOLSCOUT_WORKER_KIND"] = "main"
     runtime_file_q = shlex.quote(str(runtime_status_file))
     exit_file_q = shlex.quote(str(exit_code_file))
     wrapper = f"""
@@ -484,13 +492,17 @@ exit "$code"
         proc = subprocess.Popen(
             ["bash", "-lc", wrapper],
             cwd=str(APP_DIR),
-            env=build_env(),
+            env=env,
             stdout=handle,
             stderr=subprocess.STDOUT,
             text=True,
             start_new_session=True,
         )
 
+    job["execution_mode"] = "local"
+    if local_request is not None:
+        job["worker_kind"] = "main"
+        job["execution_request_id"] = local_request["request_id"]
     job["pid"] = proc.pid
     job["process_group_id"] = proc.pid
     job["status"] = "running"

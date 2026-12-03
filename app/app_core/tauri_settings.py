@@ -18,4 +18,4 @@ def validate_tauri_job(config, *, refine=False):
     if config.get('SCAN_MF_ON') or config.get('CROSS_BACKEND_MODELS'):
         raise ValueError('Tauri cross-worker evaluation / MF-SCAN is not supported in Phase 1/2')
     if refine:
-        raise ValueError('Tauri worker cannot run DFT refinement yet; submit DFT as a separate legacy job')
+        raise ValueError('Tauri worker cannot run DFT refinement yet; submit DFT as a separate main-environment job')

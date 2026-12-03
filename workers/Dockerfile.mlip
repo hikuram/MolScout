@@ -1,0 +1,46 @@
+# Independent runtime images. Use official CUDA PyTorch wheels (including CUDA
+# user-space libraries), not the much larger NGC development image.
+FROM python:3.12-slim-bookworm AS common
+ARG TORCH_VERSION=2.12.0
+ARG TORCH_INDEX=https://download.pytorch.org/whl/cu130
+ENV DEBIAN_FRONTEND=noninteractive \
+    SELLA_DISABLE_GPU=1 MPLBACKEND=Agg PYTHONUNBUFFERED=1 \
+    HF_HOME=/opt/MolScout/.cache/huggingface \
+    PYTHONPATH=/opt/MolScout/app:/opt/MolScout/core
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates git build-essential gfortran pkg-config \
+    libblas-dev liblapack-dev coinor-libipopt-dev coinor-libipopt1v5 \
+    libgomp1 fontconfig && rm -rf /var/lib/apt/lists/*
+RUN python -m pip install --no-cache-dir "torch==${TORCH_VERSION}" --index-url "$TORCH_INDEX" \
+    && python -c "from importlib.metadata import version; print('torch==' + version('torch'))" > /tmp/torch-constraint.txt \
+    && python -m pip install --no-cache-dir -c /tmp/torch-constraint.txt \
+        'ase>=3.28.0' 'pydmf>=1.2.1' 'cyipopt>=1.6.1' 'sella>=2.6.0' \
+        'numpy>=2.4.6' 'scipy>=1.17.1' 'pandas>=3.0.3' 'matplotlib>=3.10.9' \
+        'seaborn>=0.13.2' 'rmsd>=1.6.5' 'pyscf>=2.13.0' 'basis-set-exchange' \
+    && python -m pip check
+WORKDIR /opt/MolScout
+
+FROM common AS orbmol
+ARG ORBMOL_REF=main
+RUN python -m pip install --no-cache-dir -c /tmp/torch-constraint.txt \
+    "orb-models @ git+https://github.com/orbital-materials/orb-models.git@${ORBMOL_REF}" \
+    'nvalchemi-toolkit-ops==0.4.1' 'tblite>=0.6.0' \
+    && python -m pip check \
+    && python -c "from orb_models.forcefield import pretrained; pretrained.orbmol_v2(device='cpu', precision='float64'); pretrained.orbmol_v1_conservative(device='cpu', precision='float64')"
+ENV HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
+COPY . /opt/MolScout
+
+FROM common AS upet
+ARG UPET_VERSION=0.3.1
+ARG PREFETCH_UPET_CHECKPOINTS=1
+ENV MOLSCOUT_UPET_CHECKPOINT_DIR=/opt/MolScout/.cache/upet_models/models
+RUN python -m pip install --no-cache-dir -c /tmp/torch-constraint.txt \
+    "upet==${UPET_VERSION}" 'nvalchemi-toolkit-ops==0.4.1' \
+    && python -m pip check \
+    && python -c "from upet.ase import UPETCalculator; import inspect; print(inspect.signature(UPETCalculator))"
+RUN if [ "$PREFETCH_UPET_CHECKPOINTS" = 1 ]; then \
+    python -c "from huggingface_hub import hf_hub_download; [hf_hub_download(repo_id='lab-cosmo/upet', filename='models/pet-omol-' + size + '-v1.0.0.ckpt', local_dir='/opt/MolScout/.cache/upet_models') for size in ('s', 'l')]" \
+    && echo '9a78baeb288751490bb351371fc4df41505b7165b6f74ef2d61125d28fe3d298  /opt/MolScout/.cache/upet_models/models/pet-omol-s-v1.0.0.ckpt' | sha256sum -c - \
+    && echo 'aba2ca84306e9c51abe9172df05fb950507391c5412716c9a81883c320500093  /opt/MolScout/.cache/upet_models/models/pet-omol-l-v1.0.0.ckpt' | sha256sum -c -; fi
+ENV HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
+COPY . /opt/MolScout

@@ -5,12 +5,12 @@ import os
 import uuid
 from pathlib import Path
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 REQUEST = 'execution_request.json'
 STATUS = 'execution_status.json'
 CANCEL = 'execution_cancel.json'
 PATH_FIELDS = ('directory', 'reactant', 'product', 'input', 'config')
-METHODS = {'orbmol', 'orbmol+alpb', 'pyscf', 'pyscf_high', 'so3lr-tauri'}
+METHODS = {'orbmol', 'orbmol+alpb', 'pyscf', 'pyscf_high', 'so3lr-tauri', 'upet-omol'}
 
 
 def atomic_json(path, payload):
@@ -58,6 +58,36 @@ def validate_arguments(args):
         raise ValueError('Invalid result CSV basename')
 
 
+def route_worker(args, config):
+    """Route pure MLIP jobs independently; keep old coupled jobs intact."""
+    method = args['method']
+    refine = bool(config.get('REFINE_ENERGY_ON', args.get('refine', False)))
+    if args.get('workflow') == 'Figure refresh only':
+        return 'main'
+    if method == 'so3lr-tauri':
+        from .tauri_settings import validate_tauri_job
+        validate_tauri_job(config, refine=refine)
+        return 'tauri'
+    if method == 'upet-omol':
+        from .backend_settings import validate_upet_job
+        validate_upet_job(config, charge=args['charge'], refine=refine)
+        return 'upet'
+    if config.get('SCAN_MF_ON') or config.get('CROSS_BACKEND_MODELS'):
+        return 'legacy'
+    if method in {'orbmol', 'orbmol+alpb'}:
+        return 'legacy' if refine else 'orbmol'
+    # DFT uses the existing main environment, in a short-lived process group.
+    # Explicitly retain compatibility if a DFT job requests MLIP refinement.
+    if refine and config.get('REFINE_CALC_TYPE', 'pyscf_high') not in {'pyscf', 'pyscf_high'}:
+        return 'legacy'
+    return 'main'
+
+
+def request_config(args, root):
+    path = resolve_path(root, args.get('config'))
+    return read_json(path) if path else {}
+
+
 def make_request(job, root):
     from .workflow_runner import parse_args
     command = job['command']
@@ -68,7 +98,7 @@ def make_request(job, root):
         args[key] = relative_path(root, args[key])
     args['catfiles'] = [relative_path(root, p) for p in (args['catfiles'] or [])]
     validate_arguments(args)
-    worker = 'tauri' if args['method'] == 'so3lr-tauri' else 'legacy'
+    worker = route_worker(args, request_config(args, root))
     return {'schema_version': SCHEMA_VERSION, 'request_id': uuid.uuid4().hex,
             'session_id': str(job['session_id']), 'job_id': str(job['job_id']),
             'worker': worker, 'arguments': args,
@@ -77,11 +107,11 @@ def make_request(job, root):
 
 def worker_args(request, root):
     import argparse
-    if request['schema_version'] != SCHEMA_VERSION:
+    if request['schema_version'] not in {1, SCHEMA_VERSION}:
         raise ValueError('Unsupported worker schema')
     args = dict(request['arguments'])
     validate_arguments(args)
-    expected = 'tauri' if args['method'] == 'so3lr-tauri' else 'legacy'
+    expected = ('tauri' if args['method'] == 'so3lr-tauri' else 'legacy') if request['schema_version'] == 1 else route_worker(args, request_config(args, root))
     if request['worker'] != expected:
         raise ValueError('Worker/method mismatch')
     for key in PATH_FIELDS:

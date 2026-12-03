@@ -62,7 +62,7 @@ def write_job_manifest(
 
     payload = {
         "version": 2,
-        "execution_contract_version": 1,
+        "execution_contract_version": 2,
         "method": str(job.get("method") or ""),
         "job_id": job_id,
         "job_name": str(job.get("name") or job_id),

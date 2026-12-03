@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from .tauri_settings import DEFAULT_TAURI_SIZE, validate_tauri_job
+from .backend_settings import DEFAULT_UPET_SIZE, validate_upet_job
 
 
 class JsonSubmissionError(ValueError):
@@ -48,6 +49,7 @@ WORKFLOW_PRESETS = {
 PATH_DEFAULT_KEY_MAP = {
     "ORBMOL_VERSION": "orbmol_version",
     "TAURI_SIZE": "tauri_size",
+    "UPET_SIZE": "upet_size",
     "TAURI_EXPORT_AUX": "tauri_export_aux",
     "TBLITE_METHOD": "tblite",
     "TBLITE_ACCURACY": "tblite_accuracy",
@@ -81,6 +83,7 @@ PATH_DEFAULT_KEY_MAP = {
 CONCAT_DEFAULT_KEY_MAP = {
     "ORBMOL_VERSION": "orbmol_version",
     "TAURI_SIZE": "tauri_size",
+    "UPET_SIZE": "upet_size",
     "TAURI_EXPORT_AUX": "tauri_export_aux",
     "TBLITE_METHOD": "tblite",
     "TBLITE_ACCURACY": "tblite_accuracy",
@@ -182,6 +185,11 @@ def parse_json_config(data: bytes) -> dict[str, Any]:
             validate_tauri_job(payload, refine=bool(payload.get("REFINE_ENERGY_ON", False)))
         except ValueError as exc:
             raise JsonSubmissionError(str(exc)) from exc
+    if str(payload["CALC_TYPE"]).lower() == "upet-omol":
+        try:
+            validate_upet_job(payload, charge=payload["CHARGE"], refine=bool(payload.get("REFINE_ENERGY_ON", False)))
+        except ValueError as exc:
+            raise JsonSubmissionError(str(exc)) from exc
     return payload
 
 
@@ -230,7 +238,7 @@ def workflow_steps(config: dict[str, Any]) -> dict[str, bool]:
         "ts_opt": bool(config.get("TSOPT_ON", True)),
         "irc": bool(config.get("IRC_ON", True)),
         "vib": bool(config.get("VIB_ON", True)),
-        "refine": bool(config.get("REFINE_ENERGY_ON", str(config.get("CALC_TYPE", "")) != "so3lr-tauri")),
+        "refine": bool(config.get("REFINE_ENERGY_ON", str(config.get("CALC_TYPE", "")) not in {"so3lr-tauri", "upet-omol"})),
     }
 
 
@@ -251,6 +259,8 @@ def configuration_summary(config: dict[str, Any]) -> list[dict[str, str]]:
     calculator = str(config.get("CALC_TYPE", ""))
     if calculator == "so3lr-tauri":
         calculator += f"-{config.get('TAURI_SIZE', DEFAULT_TAURI_SIZE)}-{config.get('TAURI_RELEASE', '2606')}"
+    if calculator == "upet-omol":
+        calculator += f"-{config.get('UPET_SIZE', DEFAULT_UPET_SIZE)}"
     if mf_scan_on:
         guide = f"OrbMol {config.get('ORBMOL_VERSION', 'v2')}"
         if str(config.get("SCAN_MF_MLIP_CALC_TYPE", "orbmol")).lower() == "orbmol+alpb":
@@ -292,7 +302,7 @@ def _method_defaults(config: dict[str, Any]) -> dict[str, object]:
         method = "orbmol"
         custom = "orbmol"
         solvent = str(config.get("ALPB_SOLVENT", "water"))
-    elif calc_type in {"so3lr-tauri", "orbmol", "pyscf", "pyscf_high"}:
+    elif calc_type in {"so3lr-tauri", "upet-omol", "orbmol", "pyscf", "pyscf_high"}:
         method = calc_type
         custom = calc_type
         solvent = "None"

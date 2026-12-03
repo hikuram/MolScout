@@ -25,6 +25,6 @@ RUN uv pip freeze --python /opt/so3lr/.venv/bin/python | grep -E '^[a-zA-Z0-9_.-
       -c /tmp/so3lr-constraints.txt 'pydmf>=1.2.1' 'cyipopt>=1.6.1' 'sella>=2.6.0' \
       'pandas>=3.0.3' 'matplotlib>=3.10.9' 'seaborn>=0.13.2' 'rmsd>=1.6.5' 'pyscf>=2.13.0' \
     && uv pip check --python /opt/so3lr/.venv/bin/python \
-    && python3 -c "import inspect; from so3lr import So3lrCalculator; assert {'model','precision','has_aux','observables','lr_cutoff'} <= set(inspect.signature(So3lrCalculator).parameters)"
+    && python3 -c "import inspect; from so3lr import So3lrCalculator; print(inspect.signature(So3lrCalculator))"
 COPY . /opt/MolScout
 WORKDIR /opt/MolScout

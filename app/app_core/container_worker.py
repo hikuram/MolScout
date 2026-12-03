@@ -44,6 +44,10 @@ def main():
                           lr_cutoff_A=config.get('TAURI_LR_CUTOFF', 100.0),
                           so3lr_revision=revision.read_text().strip() if revision.is_file() else None,
                           upstream_lock_sha256=hashlib.sha256(lock.read_bytes()).hexdigest() if lock.is_file() else None)
+    if request['worker'] == 'orbmol':
+        provenance.update(model=f"orbmol-{args.orbmol_version or config.get('ORBMOL_VERSION', 'v2')}", precision='float64')
+    if request['worker'] == 'upet':
+        provenance.update(model=f"pet-omol-{config.get('UPET_SIZE', 's')}-1.0.0", precision='float64', electronic_state='neutral singlet only')
     atomic_json(root / 'worker_environment.json', provenance)
     os.chdir(root)
     run_workflow(args)

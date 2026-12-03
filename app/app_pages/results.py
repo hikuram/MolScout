@@ -6,6 +6,7 @@ import streamlit as st
 
 from app_ui.i18n import t
 
+from app_core.backend_settings import method_display, workflow_display
 from app_core.session_manager import get_job, get_session, list_jobs
 from app_ui.sidebar import database_job_selection, database_selection
 from app_ui.views import render_job_detail
@@ -60,7 +61,8 @@ if len(selected_jobs) > 1:
         [
             {
                 "Job": str(item.get("job_id") or "-"),
-                "Workflow": str(item.get("workflow") or item.get("name") or "-"),
+                "Method": method_display(item),
+                "Workflow": workflow_display(item),
                 "Status": str(item.get("status") or "-"),
                 "Job Note": str(item.get("notes") or ""),
             }

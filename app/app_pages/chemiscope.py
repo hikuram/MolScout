@@ -12,6 +12,7 @@ import streamlit as st
 
 from app_ui.i18n import t
 
+from app_core.backend_settings import method_display, workflow_display
 from app_core.session_manager import get_job, get_session, session_dir
 from app_core.trajectory_viewer import (
     DEFAULT_MAX_FRAMES,
@@ -524,7 +525,8 @@ if len(selected_jobs) > 1:
         [
             {
                 "Job": str(item.get("job_id") or "-"),
-                "Workflow": str(item.get("workflow") or item.get("name") or "-"),
+                "Method": method_display(item),
+                "Workflow": workflow_display(item),
                 "Status": str(item.get("status") or "-"),
                 "Job Note": str(item.get("notes") or ""),
             }

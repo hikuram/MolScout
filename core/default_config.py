@@ -54,6 +54,9 @@ TAURI_RELEASE: str = "2606"
 TAURI_LR_CUTOFF: float = 100.0
 TAURI_EXPORT_AUX: bool = True
 
+# UPET Primary (neutral singlet only; pinned PET-OMol checkpoints)
+UPET_SIZE: str = "s"
+
 # OrbMol settings
 ORBMOL_VERSION: str = "v2" # "v1", "v2"
 

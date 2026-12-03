@@ -404,6 +404,10 @@ def make_calculator(calc_type, atoms, base_name):
         from tauri_aux import make_tauri_calculator
         calculator = make_tauri_calculator(atoms)
 
+    elif calc_type == "upet-omol":
+        from upet_primary import make_upet_calculator
+        calculator = make_upet_calculator(atoms)
+
     # orbmol
     elif calc_type == "orbmol":
         from orb_models.forcefield.inference.calculator import ORBCalculator

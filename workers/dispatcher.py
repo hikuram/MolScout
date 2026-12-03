@@ -17,7 +17,9 @@ from app_core.worker_contract import REQUEST, STATUS, CANCEL, atomic_json, read_
 DATA = Path('/opt/MolScout/data')
 HOST_DATA = Path(os.environ['MOLSCOUT_HOST_DATA_DIR'])
 IMAGES = {'legacy': os.environ.get('MOLSCOUT_LEGACY_IMAGE', 'molscout-legacy:local'),
-          'tauri': os.environ.get('MOLSCOUT_TAURI_IMAGE', 'molscout-tauri:local')}
+          'tauri': os.environ.get('MOLSCOUT_TAURI_IMAGE', 'molscout-tauri:local'),
+          'orbmol': os.environ.get('MOLSCOUT_ORBMOL_IMAGE', 'molscout-orbmol:local'),
+          'upet': os.environ.get('MOLSCOUT_UPET_IMAGE', 'molscout-upet:local')}
 TERMINAL = {'finished', 'failed', 'cancelled'}
 
 
@@ -45,6 +47,8 @@ def inspect(name):
 
 def process(root):
     req = read_json(root / REQUEST)
+    if req.get('worker') == 'main':
+        return False  # handled only by the app's serial queue/process group
     rid = req['request_id']
     if not re.fullmatch(r'[0-9a-f]{32}', rid):
         raise ValueError('invalid request ID')

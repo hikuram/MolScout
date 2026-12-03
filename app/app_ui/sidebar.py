@@ -10,6 +10,7 @@ import streamlit as st
 
 from app_ui.i18n import t, tf
 
+from app_core.backend_settings import method_display, workflow_display
 from app_core.paths import WORKER_LOG_FILE
 from app_core.session_manager import create_session, list_jobs, list_sessions, touch_session
 from app_core.utils import tail_text
@@ -681,7 +682,8 @@ def _render_session_jobs_selector(
     rows = [
         {
             "Job": str(item.get("job_id") or "-"),
-            "Workflow": str(item.get("workflow") or item.get("name") or "-"),
+            "Method": method_display(item),
+            "Workflow": workflow_display(item),
             "Status": str(item.get("status") or "-"),
             "Job Note": str(item.get("notes") or ""),
         }
@@ -690,7 +692,8 @@ def _render_session_jobs_selector(
     table_height = min(245, 36 + 35 * len(rows))
     column_config = {
         "Job": st.column_config.TextColumn("Job", width="medium"),
-        "Workflow": st.column_config.TextColumn("Workflow", width="medium"),
+        "Method": st.column_config.TextColumn("Method", width="medium"),
+        "Workflow": st.column_config.TextColumn("Workflow", width="small", help="I=Initial Path, T=TSopt, R=IRC, V=Vibration/Thermo, E=Energy Refinement; -=disabled"),
         "Status": st.column_config.TextColumn("Status", width="small"),
         "Job Note": st.column_config.TextColumn("Job Note", width="large"),
     }
@@ -899,7 +902,7 @@ def render_database_sidebar(sessions: list[dict] | None = None) -> dict | None:
                             int(selected_job.get("artifact_catalog_count") or 0),
                         )
                         workflow = selected_job.get("workflow") or selected_job.get("name") or "-"
-                        method = selected_job.get("method") or "-"
+                        method = method_display(selected_job)
                         st.caption(f"Workflow: {workflow}")
                         st.caption(f"Method: {method}")
                         st.caption(
@@ -935,7 +938,8 @@ def render_database_sidebar(sessions: list[dict] | None = None) -> dict | None:
                             )
                             overrides = selected_job.get("config_overrides", {})
                             st.caption(
-                                f"OrbMol: {overrides.get('ORBMOL_VERSION', '-')} | "
+                                f"Model: {method_display(selected_job)} | "
+                                f"Worker: {selected_job.get('worker_kind', '-')} | "
                                 f"ALPB: {overrides.get('ALPB_SOLVENT', '-')}"
                             )
                             st.caption(

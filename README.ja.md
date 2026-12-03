@@ -1,6 +1,6 @@
 # MolScout
 
-> **暫定 Phase 1/2（SO3LR Tauri）:** [独立Worker版の導入手順・出力仕様・制約](docs/06_worker_phase1_2.ja.md)。既定MethodはTauri-L。以下の旧版手順より先に、この手順を確認してください。
+> **Experimental Phase 3.1-3.3:** [Independent MLIP worker setup and migration](docs/07_worker_phase3_1_3.md). Default: Tauri-L. Read this before using the older installation instructions below. [Phase 1/2 notes](docs/06_worker_phase1_2.ja.md).
 
 [English](README.md)
 

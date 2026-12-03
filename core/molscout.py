@@ -1918,7 +1918,7 @@ def csv_has_missing_initial_energies(csv_file):
 
 
 def write_cat_initial_energies(traj_name, csv_name):
-    if g.CALC_TYPE == "so3lr-tauri":
+    if g.CALC_TYPE in {"so3lr-tauri", "upet-omol"}:
         write_energies(traj_name, csv_name, energy_recalc=True)
         return
     write_energies(traj_name, csv_name)
@@ -2043,8 +2043,13 @@ if __name__ == '__main__':
         g.IRC_ON = False
 
     if g.CALC_TYPE == "so3lr-tauri":
-        if g.REFINE_ENERGY_ON or g.SCAN_MF_ON or g.CROSS_BACKEND_MODELS:
+        if not g.PRESERVE_CSV_ON and (g.REFINE_ENERGY_ON or g.SCAN_MF_ON or g.CROSS_BACKEND_MODELS):
             sys.exit("abort: Tauri worker does not support inline DFT refinement, MF-SCAN or cross-backend evaluation in Phase 1/2")
+    if g.CALC_TYPE == "upet-omol" and not g.PRESERVE_CSV_ON:
+        if g.CHARGE != 0 or g.MULT != 1 or g.UPET_SIZE not in {"s", "l"}:
+            sys.exit("abort: PET-OMol Primary requires neutral singlet and size s/l")
+        if g.REFINE_ENERGY_ON or g.SCAN_MF_ON or g.CROSS_BACKEND_MODELS:
+            sys.exit("abort: UPET Primary does not support inline DFT, MF-SCAN or cross-backend evaluation yet")
     validate_runtime_inputs()
 
     save_config(config_to_dict(g), "resolved_config.json")
@@ -2082,7 +2087,7 @@ if __name__ == '__main__':
             process_local_maxima()
             
     elif not getattr(g, 'PRESERVE_CSV_ON', False):
-        if getattr(g, 'INIT_RECALC_MODE_ON', False) or g.CALC_TYPE == "so3lr-tauri":
+        if getattr(g, 'INIT_RECALC_MODE_ON', False) or g.CALC_TYPE in {"so3lr-tauri", "upet-omol"}:
             #Ignore the file's energy, strictly recalculate
             write_energies(g.I_TRAJ, g.R_CSV, energy_recalc=True)
         else:
