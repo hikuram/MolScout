@@ -5,7 +5,7 @@ import os
 import uuid
 from pathlib import Path
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 REQUEST = 'execution_request.json'
 STATUS = 'execution_status.json'
 CANCEL = 'execution_cancel.json'
@@ -83,6 +83,29 @@ def route_worker(args, config):
     return 'main'
 
 
+
+def execution_plan(args, config):
+    """Plan v3 worker and optional same-job DFT stage; old coupled jobs stay compatible."""
+    cfg = dict(config)
+    method = args['method']
+    refine = bool(cfg.get('REFINE_ENERGY_ON', args.get('refine', False)))
+    deferred = (method in {'orbmol', 'orbmol+alpb', 'so3lr-tauri', 'upet-omol'}
+                and refine and cfg.get('REFINE_CALC_TYPE', 'pyscf_high') in {'pyscf', 'pyscf_high'}
+                and not cfg.get('SCAN_MF_ON') and not cfg.get('CROSS_BACKEND_MODELS')
+                and args.get('workflow') not in {'Figure refresh only', 'Single-point Evaluation', 'Energy Refinement'})
+    if deferred:
+        cfg['REFINE_ENERGY_ON'] = False
+    worker = route_worker(args, cfg)
+    from .additional_settings import reserved_cross_model
+    if reserved_cross_model(cfg):
+        if cfg.get('CROSS_BACKEND_MODELS'):
+            raise ValueError('Do not combine legacy and independent cross-backend requests.')
+        if cfg.get('CROSS_WORKER_SOURCE', 'optpoints') not in {'optpoints', 'initial_path'}:
+            raise ValueError('Invalid cross-worker source')
+        if cfg.get('SCAN_MF_ON') or args.get('workflow') in {'Figure refresh only', 'Single-point Evaluation', 'Energy Refinement'}:
+            raise ValueError('Automatic cross-worker evaluation requires a Primary workflow.')
+    return worker, deferred
+
 def request_config(args, root):
     path = resolve_path(root, args.get('config'))
     return read_json(path) if path else {}
@@ -98,20 +121,27 @@ def make_request(job, root):
         args[key] = relative_path(root, args[key])
     args['catfiles'] = [relative_path(root, p) for p in (args['catfiles'] or [])]
     validate_arguments(args)
-    worker = route_worker(args, request_config(args, root))
+    worker, deferred = execution_plan(args, request_config(args, root))
     return {'schema_version': SCHEMA_VERSION, 'request_id': uuid.uuid4().hex,
             'session_id': str(job['session_id']), 'job_id': str(job['job_id']),
-            'worker': worker, 'arguments': args,
+            'worker': worker, 'deferred_refine': deferred, 'arguments': args,
             'outputs': {'directory': 'run_output', 'stdout': 'stdout.log', 'status': STATUS}}
 
 
 def worker_args(request, root):
     import argparse
-    if request['schema_version'] not in {1, SCHEMA_VERSION}:
+    if request['schema_version'] not in {1, 2, SCHEMA_VERSION}:
         raise ValueError('Unsupported worker schema')
     args = dict(request['arguments'])
     validate_arguments(args)
-    expected = ('tauri' if args['method'] == 'so3lr-tauri' else 'legacy') if request['schema_version'] == 1 else route_worker(args, request_config(args, root))
+    if request['schema_version'] == 1:
+        expected = 'tauri' if args['method'] == 'so3lr-tauri' else 'legacy'
+    elif request['schema_version'] == 2:
+        expected = route_worker(args, request_config(args, root))
+    else:
+        expected, deferred = execution_plan(args, request_config(args, root))
+        if request.get('deferred_refine', False) != deferred:
+            raise ValueError('Refinement plan mismatch')
     if request['worker'] != expected:
         raise ValueError('Worker/method mismatch')
     for key in PATH_FIELDS:

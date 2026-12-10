@@ -111,7 +111,7 @@ def test_dispatcher_lifecycle(tmp_path, monkeypatch, method, image):
 @pytest.mark.parametrize('method,config,expected', [
     ('orbmol', {}, 'orbmol'),
     ('orbmol+alpb', {}, 'orbmol'),
-    ('orbmol', {'REFINE_ENERGY_ON': True}, 'legacy'),
+    ('orbmol', {'REFINE_ENERGY_ON': True}, 'orbmol'),
     ('orbmol', {'CROSS_BACKEND_MODELS': ['pet-omol-s']}, 'legacy'),
     ('pyscf', {}, 'main'),
     ('pyscf_high', {'REFINE_ENERGY_ON': True}, 'main'),
@@ -122,14 +122,14 @@ def test_dispatcher_lifecycle(tmp_path, monkeypatch, method, image):
 def test_phase3_routing(tmp_path, method, config, expected):
     atomic_json(tmp_path / 'job_config.json', config)
     req = request_for(tmp_path, method)
-    assert req['schema_version'] == 2
+    assert req['schema_version'] == 3
     assert req['worker'] == expected
     assert worker_args(req, tmp_path).method == method
 
 
 @pytest.mark.parametrize('config', [
     {'MULT': 3}, {'UPET_SIZE': 'm'}, {'ALPB_SOLVENT': 'water'},
-    {'REFINE_ENERGY_ON': True}, {'CROSS_BACKEND_MODELS': ['pet-omol-l']},
+    {'REFINE_ENERGY_ON': True, 'REFINE_CALC_TYPE': 'orbmol'}, {'CROSS_BACKEND_MODELS': ['pet-omol-l']},
 ])
 def test_upet_primary_unsupported(tmp_path, config):
     atomic_json(tmp_path / 'job_config.json', config)

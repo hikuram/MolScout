@@ -33,6 +33,10 @@ def method_display(job):
 
 def workflow_display(job):
     name = str(job.get('workflow') or job.get('name') or '-')
+    if name == 'Single-point Evaluation':
+        return 'SPC'
+    if name == 'Energy Refinement':
+        return 'ER'
     if name == 'Figure refresh only':
         return 'FIG'
     steps = job.get('workflow_steps')

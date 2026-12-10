@@ -51,6 +51,11 @@ WORKFLOW_LABELS = {
     },
 }
 
+INTERNAL_WORKFLOWS = {
+    "Single-point Evaluation": {"script": "molscout.py", "input_mode": "single_input", "help": "Fixed-geometry artifact evaluation."},
+    "Energy Refinement": {"script": "molscout.py", "input_mode": "single_input", "help": "DFT evaluation and optional matching thermal corrections."},
+}
+
 METHOD_OPTIONS = ["so3lr-tauri", "orbmol", "upet-omol", "orbmol+alpb", "pyscf", "pyscf_high", "custom"]
 ORBMOL_VERSION_OPTIONS = ["v2", "v1"]
 DEFAULT_METHOD = "so3lr-tauri"

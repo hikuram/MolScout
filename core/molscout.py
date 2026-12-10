@@ -536,6 +536,10 @@ def process_local_maxima():
             write_result(thermo_columns, thermo_values)
             log("Vib", f"-> Vibrations finished in {t_vib:.2f} s")
 
+        if getattr(g, 'RECORD_REFINEMENT_TARGETS', False) and (g.VIB_ON or getattr(g, 'DEFERRED_REFINE_ON', False)):
+            from artifact_eval import record_target
+            record_target(base_name + '.xyz', g.R_CSV, idx, thermal_corr_G, energy_ll_vib_kcal)
+
         # == Refinement ===================
         if g.REFINE_ENERGY_ON:
             t_refine_start = timepfc()
@@ -1858,6 +1862,10 @@ def process_batch_frames():
                     t_vib, vib_result, energy_ll_vib_kcal, thermal_corr_G
                 )
                 write_result(thermo_columns, thermo_values, idx)
+
+        if getattr(g, 'RECORD_REFINEMENT_TARGETS', False) and (g.VIB_ON or getattr(g, 'DEFERRED_REFINE_ON', False)) and os.path.exists(target_xyz):
+            from artifact_eval import record_target
+            record_target(target_xyz, g.R_CSV, idx, thermal_corr_G, energy_ll_vib_kcal)
 
         # == 3. High-Level Energy Refinement ==
         if getattr(g, 'REFINE_ENERGY_ON', False):

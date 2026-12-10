@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .artifact_manager import scan_job_artifacts
-from .config import OUTPUT_CATEGORY_DIRS, WORKFLOW_LABELS
+from .config import OUTPUT_CATEGORY_DIRS, WORKFLOW_LABELS, INTERNAL_WORKFLOWS
 from .paths import APP_DIR, CORE_DIR, PROJECT_ROOT
 from .session_manager import get_job, save_job
 from .utils import now_iso, parse_iso, read_json
@@ -176,7 +176,7 @@ def organize_run_output_files(output_dir: Path) -> int:
         if not path.is_file():
             continue
         relative = path.relative_to(output_dir)
-        if relative == Path("resolved_config.json") or relative.parts[0] == "tauri_aux":
+        if relative == Path("resolved_config.json") or relative.parts[0] in {"tauri_aux", "refinement_targets"}:
             continue
         if relative.parts and relative.parts[0] in category_roots:
             continue
@@ -395,14 +395,14 @@ def build_command(
 
 
 def workflow_script_name(workflow: str) -> str:
-    return WORKFLOW_LABELS[workflow]["script"]
+    return (WORKFLOW_LABELS | INTERNAL_WORKFLOWS)[workflow]["script"]
 
 
-def start_job_process(job: dict) -> dict:
-    if job.get("status") in {"running", "cancel_requested"}:
+def start_job_process(job: dict, *, refinement: bool = False) -> dict:
+    if not refinement and job.get("status") in {"running", "cancel_requested"}:
         return job  # prevent duplicate queue admission after a restart
     local_request = None
-    if os.environ.get("MOLSCOUT_EXECUTION_MODE") == "container":
+    if not refinement and os.environ.get("MOLSCOUT_EXECUTION_MODE") == "container":
         from .worker_contract import REQUEST, STATUS, CANCEL, atomic_json, make_request
         root = Path(job["stdout_log"]).parent
         try:
@@ -424,6 +424,7 @@ def start_job_process(job: dict) -> dict:
                        status="running", started_at=now_iso(), exit_code=None,
                        runtime_status_file=str(root / STATUS), exit_code_file=None,
                        completion_reason="", status_message="Waiting for container dispatcher.",
+                       deferred_refine=bool(request.get("deferred_refine")), execution_stage="primary",
                        cancel_requested_at=None, force_kill_sent_at=None)
             # Persist the job before publishing the request; the DB and filesystem
             # cannot form one atomic transaction. A missing request fails closed.
@@ -431,15 +432,17 @@ def start_job_process(job: dict) -> dict:
             atomic_json(root / REQUEST, request)
             return job
     stdout_log = Path(job["stdout_log"])
-    exit_code_file = stdout_log.with_suffix(".exit")
-    runtime_status_file = runtime_status_path_for(stdout_log)
+    exit_code_file = stdout_log.with_suffix(".refine.exit" if refinement else ".exit")
+    runtime_status_file = stdout_log.with_suffix(".refine.runtime.json") if refinement else runtime_status_path_for(stdout_log)
     if exit_code_file.exists():
         exit_code_file.unlink()
     if runtime_status_file.exists():
         runtime_status_file.unlink()
 
     command = job["command"]
-    if local_request is not None:
+    if refinement:
+        command = [sys.executable, "-m", "app_core.refinement_runner", str(stdout_log.parent)]
+    elif local_request is not None:
         command = [sys.executable, "-m", "app_core.container_worker", str(stdout_log.parent)]
     command_str = shlex.join(command)
     env = build_env()
@@ -485,7 +488,9 @@ exit "$code"
 """.strip()
 
     stdout_log.parent.mkdir(parents=True, exist_ok=True)
-    with stdout_log.open("w", encoding="utf-8") as handle:
+    with stdout_log.open("a" if refinement else "w", encoding="utf-8") as handle:
+        if refinement:
+            handle.write("\n--- DFT Energy Refinement (same job) ---\n")
         handle.write("Command:\n")
         handle.write(command_str + "\n\n")
         handle.flush()
@@ -499,14 +504,20 @@ exit "$code"
             start_new_session=True,
         )
 
+    if refinement:
+        from .worker_contract import atomic_json
+        atomic_json(stdout_log.parent / "refinement_launch.json", {"request_id": job["execution_request_id"], "pid": proc.pid})
     job["execution_mode"] = "local"
+    if refinement:
+        job["execution_stage"] = "refinement"
     if local_request is not None:
         job["worker_kind"] = "main"
         job["execution_request_id"] = local_request["request_id"]
     job["pid"] = proc.pid
     job["process_group_id"] = proc.pid
     job["status"] = "running"
-    job["started_at"] = now_iso()
+    if not refinement:
+        job["started_at"] = now_iso()
     job["updated_at"] = now_iso()
     job["exit_code"] = None
     job["exit_code_file"] = str(exit_code_file)
@@ -525,6 +536,23 @@ def sync_job_status(job: dict) -> dict:
             return job
         from .worker_contract import STATUS, read_json as read_worker_json
         root = Path(job["stdout_log"]).parent
+        launch = read_worker_json(root / "refinement_launch.json")
+        if job.get("deferred_refine") and launch.get("request_id") == job.get("execution_request_id"):
+            if launch.get("pid"):
+                # Recover a stage transition if the queue process died after spawn.
+                stdout = Path(job["stdout_log"])
+                job.update(execution_mode="local", execution_stage="refinement", pid=launch["pid"],
+                    process_group_id=launch["pid"], exit_code_file=str(stdout.with_suffix(".refine.exit")),
+                    runtime_status_file=str(stdout.with_suffix(".refine.runtime.json")))
+                save_job(job)
+                if job.get("status") == "cancel_requested":
+                    stop_job(job)
+                return sync_job_status(job)
+            message = "DFT launch state uncertain; queue held for safety. Verify GPU processes before recovery."
+            if job.get("status_message") != message:
+                job["status_message"] = message
+                save_job(job)
+            return job
         runtime = read_worker_json(root / STATUS)
         if runtime.get("request_id") != job.get("execution_request_id"):
             if not (root / "execution_request.json").is_file():
@@ -544,6 +572,13 @@ def sync_job_status(job: dict) -> dict:
             if not (root / CANCEL).exists():
                 atomic_json(root / CANCEL, {"request_id": job["execution_request_id"], "requested_at": now_iso()})
         if phase in {"finished", "failed", "cancelled"}:
+            if job.get("deferred_refine") and phase == "finished" and runtime.get("exit_code") == 0:
+                if job.get("status") == "cancel_requested" or job.get("delete_requested"):
+                    runtime = {**runtime, "phase": "cancelled", "exit_code": 143}
+                elif validate_job_outputs(job)[0] and not find_failure_marker(job):
+                    # The serial queue owns the handoff; a UI status refresh must
+                    # never independently start a second GPU process.
+                    return job
             job["exit_code"] = runtime.get("exit_code")
             job["worker_image_id"] = runtime.get("image_id")
             finalize_job(job, runtime, runtime.get("exit_code"), process_group_running=False)
@@ -640,6 +675,33 @@ def sync_job_status(job: dict) -> dict:
     return job
 
 
+
+def advance_refinement(job):
+    """Called under the queue lock only, after confirmed Docker termination."""
+    if (job.get('execution_mode') != 'container' or job.get('status') != 'running'
+            or not job.get('deferred_refine') or job.get('delete_requested')):
+        return job
+    from .worker_contract import STATUS, atomic_json, read_json as read_worker_json
+    root = Path(job['stdout_log']).parent
+    launch_path = root / "refinement_launch.json"
+    if read_worker_json(launch_path).get("request_id") == job.get("execution_request_id"):
+        return job
+    runtime = read_worker_json(root / STATUS)
+    if (runtime.get('request_id') != job.get('execution_request_id')
+            or runtime.get('phase') != 'finished' or runtime.get('exit_code') != 0):
+        return job
+    if not validate_job_outputs(job)[0] or find_failure_marker(job):
+        return sync_job_status(job)
+    job['worker_image_id'] = runtime.get('image_id')
+    atomic_json(launch_path, {'request_id': job['execution_request_id'], 'pid': None})
+    try:
+        return start_job_process(job, refinement=True)
+    except Exception as exc:
+        # A spawn/DB interruption is not proof that no GPU process exists.
+        job['status_message'] = f'DFT launch uncertain; queue held: {exc}'
+        save_job(job)
+        return job
+
 def stop_job(job: dict) -> str:
     if job.get("execution_mode") == "container":
         from .worker_contract import CANCEL, atomic_json
@@ -676,6 +738,8 @@ def stop_job(job: dict) -> str:
 
 def reload_job(session_id: str, job_id: str) -> dict | None:
     job = get_job(session_id, job_id)
-    if not job:
-        return None
-    return sync_job_status(job)
+    if job and job.get("status") in {"running", "cancel_requested"}:
+        from .queue_manager import sync_queue_state
+        sync_queue_state()
+        return get_job(session_id, job_id)
+    return job

@@ -15,18 +15,28 @@ def main():
     args = worker_args(request, root)
     if request['worker'] != os.environ.get('MOLSCOUT_WORKER_KIND'):
         raise RuntimeError('Wrong worker image for requested method')
-    # Preserve the config supplied by the GUI. Do not silently disable requested work.
     config = read_json(args.config) if args.config else {}
+    if request.get('schema_version', 1) >= 3:
+        # Save the exact VIB/refinement geometries and the thermal correction for
+        # subsequent main-environment or manually submitted evaluation stages.
+        config['RECORD_REFINEMENT_TARGETS'] = True
+        config['DEFERRED_REFINE_ON'] = bool(request.get('deferred_refine'))
+        columns = list(config.get('THERMO_EXTRA_CSV_COLUMNS', []))
+        if 'thermal_corr_G [kcal/mol]' not in columns:
+            columns.append('thermal_corr_G [kcal/mol]')
+        config['THERMO_EXTRA_CSV_COLUMNS'] = columns
+        if request.get('deferred_refine'):
+            config['DEFERRED_REFINE_ON'] = True
+            config['REFINE_ENERGY_ON'] = False
+            args.refine = False
     if request['worker'] == 'tauri':
         from .tauri_settings import validate_tauri_job
         validate_tauri_job(config, refine=bool(config.get('REFINE_ENERGY_ON', args.refine)))
-    # The GUI always stages PySCF's profile as a separate job-local artifact.
-    # Bind it to the worker's own path; leave the submitted JSON unchanged.
-    if args.config and (root / 'pyscf_config.json').is_file():
+    if (root / 'pyscf_config.json').is_file():
         config['PYSCF_CONFIG_FILE'] = str(root / 'pyscf_config.json')
-        runtime_config = root / 'worker_config.json'
-        atomic_json(runtime_config, config)
-        args.config = str(runtime_config)
+    runtime_config = root / 'worker_config.json'
+    atomic_json(runtime_config, config)
+    args.config = str(runtime_config)
     packages = {}
     for name in ('ase', 'sella', 'pydmf', 'cyipopt', 'pyscf', 'gpu4pyscf', 'orb-models',
                  'upet', 'torch', 'so3lr', 'jax', 'jaxlib', 'flax', 'jax-md', 'numpy', 'scipy'):

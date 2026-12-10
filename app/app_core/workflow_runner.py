@@ -6,13 +6,13 @@ import argparse
 import runpy
 import sys
 
-from .config import WORKFLOW_LABELS
+from .config import WORKFLOW_LABELS, INTERNAL_WORKFLOWS
 from .paths import CORE_DIR
 
 
 def parse_args(argv=None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Run a MolScout workflow with GUI-provided overrides.")
-    parser.add_argument("--workflow", choices=list(WORKFLOW_LABELS.keys()), required=True)
+    parser.add_argument("--workflow", choices=list(WORKFLOW_LABELS) + list(INTERNAL_WORKFLOWS), required=True)
     parser.add_argument("--directory", required=True)
     parser.add_argument("--charge", type=int, required=True)
     parser.add_argument("--method", required=True)
@@ -109,6 +109,29 @@ def main() -> None:
 
 def run_workflow(args):
     apply_workflow_flags(args)
+    if args.workflow in {'Single-point Evaluation', 'Energy Refinement'}:
+        from pathlib import Path
+        import default_config as g
+        from config_manager import config_to_dict, save_config
+        from artifact_eval import evaluate
+        import os
+        g.CHARGE, g.CALC_TYPE = args.charge, args.method
+        g.MULT = int(g.MULT)
+        if args.orbmol_version:
+            g.ORBMOL_VERSION = args.orbmol_version
+        if args.tauri_size:
+            g.TAURI_SIZE = args.tauri_size
+        out = Path(args.directory).resolve()
+        out.mkdir(parents=True, exist_ok=True)
+        os.chdir(out)
+        save_config(config_to_dict(g), out / 'resolved_config.json')
+        evaluate(args.input, out, args.method, forces=bool(getattr(g, 'EVALUATION_FORCES', False)),
+                 auxiliary=bool(getattr(g, 'EVALUATION_AUX', False)),
+                 thermal_records=Path(args.input).parent / 'targets.json',
+                 source_job_id=getattr(g, 'SOURCE_JOB_ID', ''), source_artifact=getattr(g, 'SOURCE_ARTIFACT', ''),
+                 result_name=args.result, refinement=args.workflow == 'Energy Refinement',
+                 exact_target_series=bool(getattr(g, 'EVALUATION_EXACT_TARGETS', False)))
+        return
     sys.argv = build_script_argv(args)
     runpy.run_path(str(CORE_DIR / "molscout.py"), run_name="__main__")
 

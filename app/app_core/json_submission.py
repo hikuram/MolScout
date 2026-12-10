@@ -180,16 +180,27 @@ def parse_json_config(data: bytes) -> dict[str, Any]:
             raise JsonSubmissionError(
                 "MF-SCAN orbmol+alpb guide requires ALPB_SOLVENT to be set."
             )
+    # A resolved Primary configuration from a deferred DFT job records the
+    # actual MLIP stage flags; restore the original requested workflow on reuse.
+    if payload.get("DEFERRED_REFINE_ON"):
+        payload = {**payload, "REFINE_ENERGY_ON": True, "DEFERRED_REFINE_ON": False}
     if str(payload["CALC_TYPE"]).lower() == "so3lr-tauri":
         try:
-            validate_tauri_job(payload, refine=bool(payload.get("REFINE_ENERGY_ON", False)))
+            validate_tauri_job(payload, refine=bool(payload.get("REFINE_ENERGY_ON", False) and payload.get("REFINE_CALC_TYPE", "pyscf_high") not in {"pyscf", "pyscf_high"}))
         except ValueError as exc:
             raise JsonSubmissionError(str(exc)) from exc
     if str(payload["CALC_TYPE"]).lower() == "upet-omol":
         try:
-            validate_upet_job(payload, charge=payload["CHARGE"], refine=bool(payload.get("REFINE_ENERGY_ON", False)))
+            validate_upet_job(payload, charge=payload["CHARGE"], refine=bool(payload.get("REFINE_ENERGY_ON", False) and payload.get("REFINE_CALC_TYPE", "pyscf_high") not in {"pyscf", "pyscf_high"}))
         except ValueError as exc:
             raise JsonSubmissionError(str(exc)) from exc
+    from .additional_settings import reserved_cross_model
+    try:
+        reserved_cross_model(payload)
+        if payload.get("CROSS_WORKER_SOURCE", "optpoints") not in {"optpoints", "initial_path"}:
+            raise ValueError("CROSS_WORKER_SOURCE must be optpoints or initial_path")
+    except ValueError as exc:
+        raise JsonSubmissionError(str(exc)) from exc
     return payload
 
 

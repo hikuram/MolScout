@@ -8,6 +8,7 @@ import importlib.metadata
 import importlib.util
 import json
 import math
+import os
 import re
 import shutil
 import subprocess
@@ -46,7 +47,7 @@ from app_core.config import (
     WORKFLOW_LABELS,
     XYZ_EXTENSIONS,
 )
-from app_core.job_runner import build_command, reload_job, stop_job, workflow_script_name
+from app_core.job_runner import build_command, reload_job, workflow_script_name
 from app_core.job_manifest import manifest_input, write_job_manifest
 from app_core.paths import APP_DIR, AUTO_REFRESH_SECONDS, SESSION_RETENTION_DAYS, WORKER_LOG_FILE, ensure_app_dirs
 from app_core.cross_backend_settings import (
@@ -65,6 +66,7 @@ from app_core.population_settings import (
 )
 from app_core.queue_manager import (
     delete_job_from_queue,
+    request_stop_job,
     enqueue_job,
     enqueue_jobs,
     delete_job_record,
@@ -1825,11 +1827,11 @@ def render_method_live_controls(
             **selectbox_default_kwargs(alpb_key, alpb_options, "None"),
         )
         if method == "so3lr-tauri":
-            st.caption(t("Tauri worker: isolated molecules, FP64. Model weights: CC BY-NC 4.0. Inline DFT refinement and cross-worker evaluation are not yet available."))
+            st.caption(t("Tauri worker: isolated molecules, FP64. Model weights: CC BY-NC 4.0. DFT refinement follows Worker completion."))
         if method == "upet-omol":
             st.caption("PET-OMol Primary: vacuum, neutral singlets, conservative forces, FP64 (experimental).")
         if method == "orbmol":
-            st.caption("Standalone calculations use the OrbMol worker; inline DFT/PET comparison uses the legacy environment until Phase 3.4/3.5.")
+            st.caption("OrbMol calculations use an independent Worker. DFT refinement runs in the main environment after the Worker stops.")
     return method, str(orbmol_version), str(alpb_solvent), is_orbmol and alpb_solvent != "None"
 
 
@@ -1992,8 +1994,8 @@ def render_workflow_preview_dialog(
         10,
         "Cross-backend MLIP Delta E",
         bool(selected_cross_backend_models(cross_backend_settings)),
-        t("PET-OMol evaluates the completed Primary OrbMol energy series, without replacing the original results."),
-        "cross_backend.csv" if selected_cross_backend_models(cross_backend_settings) else "",
+        "Evaluate the completed Primary artifact in an independent job." if cross_backend_settings.get("cross_worker") else t("PET-OMol evaluates the completed Primary OrbMol energy series, without replacing the original results."),
+        ("Additional job / result.csv" if cross_backend_settings.get("cross_worker") else "cross_backend.csv") if selected_cross_backend_models(cross_backend_settings) else "",
     )
     render_workflow_preview_step(
         11,
@@ -2073,8 +2075,8 @@ def render_concat_workflow_preview_dialog(
         7,
         "Cross-backend MLIP Delta E",
         bool(selected_cross_backend_models(cross_backend_settings)),
-        t("PET-OMol evaluates the completed Primary OrbMol energy series, without replacing the original results."),
-        "cross_backend.csv" if selected_cross_backend_models(cross_backend_settings) else "",
+        "Evaluate the completed Primary artifact in an independent job." if cross_backend_settings.get("cross_worker") else t("PET-OMol evaluates the completed Primary OrbMol energy series, without replacing the original results."),
+        ("Additional job / result.csv" if cross_backend_settings.get("cross_worker") else "cross_backend.csv") if selected_cross_backend_models(cross_backend_settings) else "",
     )
     render_workflow_preview_step(
         8,
@@ -2086,7 +2088,7 @@ def render_concat_workflow_preview_dialog(
 
 
 def render_cross_backend_settings(
-    prefix: str, *, eligible: bool = True, allow_optpoints: bool = True
+    prefix: str, *, eligible: bool = True, allow_optpoints: bool = True, cross_worker: bool = False
 ) -> dict[str, object]:
     """Optional secondary MLIP single points, independent of the Primary path."""
     if not eligible:
@@ -2108,6 +2110,20 @@ def render_cross_backend_settings(
                 "Your saved preferences are retained."
             ))
         return dict(CROSS_BACKEND_UI_DEFAULTS)
+
+    if cross_worker:
+        from app_core.additional_settings import MODELS
+        options = ["none", *[m for m in MODELS if not m.startswith("pyscf")]]
+        model_key = f"{prefix}_cross_model"
+        if st.session_state.get(model_key, "none") not in options:
+            st.session_state[model_key] = "none"
+        target = "optpoints" if allow_optpoints else "initial_path"
+        with st.expander(t("Cross-backend MLIP Delta E (optional)"), expanded=False):
+            model = st.selectbox("Evaluation model", options, key=model_key,
+                **selectbox_default_kwargs(model_key, options, "none"))
+            st.caption(f"After Primary completion: evaluate {target} in one independent job (FP64). "
+                       "Tauri includes auxiliary observables. Other artifacts can be evaluated from Results.")
+        return {"cross_worker": True, "cross_model": model, "cross_precision": "float64", "cross_source": target}
 
     values: dict[str, object] = {}
     with st.expander(t("Cross-backend MLIP Delta E (optional)"), expanded=False):
@@ -2773,6 +2789,10 @@ def render_job_detail(
             f"Initial path method: {overrides.get('INIT_PATH_METHOD', 'DMF')}"
         )
 
+        if job.get("source_job_id"):
+            st.caption(f"Source: {job['source_job_id']} / {job.get('source_artifact', '')}")
+        if job.get("cross_worker_status"):
+            st.caption(job["cross_worker_status"])
         if job.get("notes"):
             st.caption(job["notes"])
 
@@ -2791,7 +2811,7 @@ def render_job_detail(
         reorder_queue_for_session(session_id, order)
         st.rerun()
     if action_cols[2].button(t(':material/stop_circle: Stop'), key=f"stop_{job['job_id']}", disabled=job["status"] != "running"):
-        stop_result = stop_job(job)
+        stop_result = request_stop_job(session_id, job["job_id"])
         if stop_result == "signaled":
             st.warning(t('Stop signal sent. The queue will advance after stop confirmation.'))
         elif stop_result == "error":
@@ -3376,7 +3396,7 @@ def render_job_submission(session: dict) -> None:
                         extra_tauri_size = col.selectbox("Additional Tauri size", list(TAURI_SIZES), index=2, key=f"{session_id}_extra_tauri_size", format_func=str.upper)
                     else:
                         extra_upet_size = col.selectbox("Additional PET-OMol size", list(UPET_SIZES), key=f"{session_id}_extra_upet_size", format_func=str.upper)
-                st.caption(f"{1 + len(additional_methods)} independent Primary jobs. No inline refinement or cross-backend evaluation in multi-method mode.")
+                st.caption(f"{1 + len(additional_methods)} independent Primary jobs. In container mode, each job can include DFT refinement and a reserved cross-backend evaluation.")
 
         preview_scan_indices: list[int] = []
         preview_scan_error: str | None = None
@@ -3504,10 +3524,12 @@ def render_job_submission(session: dict) -> None:
             key=save_fig_key,
             **widget_default_kwargs(save_fig_key, value=True),
         )
-        cross_backend_eligible = method == "orbmol" and not mf_scan_active and preset != "Figure refresh only"
+        cross_worker_mode = os.environ.get("MOLSCOUT_EXECUTION_MODE") == "container"
+        cross_backend_eligible = (method in MLIP_METHODS or method in {"pyscf", "pyscf_high"}) if cross_worker_mode else method == "orbmol"
+        cross_backend_eligible = cross_backend_eligible and not mf_scan_active and preset != "Figure refresh only"
         cross_backend_settings = render_cross_backend_settings(
             session_id,
-            eligible=cross_backend_eligible,
+            eligible=cross_backend_eligible, cross_worker=cross_worker_mode,
         )
 
         st.space("small")
@@ -3615,26 +3637,28 @@ def render_job_submission(session: dict) -> None:
         extra_orbmol_version=extra_orbmol_version, extra_tauri_size=extra_tauri_size, extra_upet_size=extra_upet_size)
     if mf_scan_active:
         specs = [(effective_method, specs[0][1])]
-    if additional_methods and (not do_path or do_refine or selected_cross_backend_models(cross_backend_settings)):
-        errors.append("Multiple Primary methods require Initial Path, without inline DFT refinement or cross-backend evaluation (Phase 3.4/3.5 pending).")
+    if additional_methods and (not do_path or (not cross_worker_mode and (do_refine or selected_cross_backend_models(cross_backend_settings)))):
+        errors.append("Multiple Primary methods require Initial Path; additional evaluation requires container execution.")
     for candidate, overrides in specs:
         try:
             if candidate == "so3lr-tauri":
-                validate_tauri_job({**overrides, "TAURI_EXPORT_AUX": bool(tauri_export_aux)}, refine=bool(do_refine))
+                validate_tauri_job({**overrides, "TAURI_EXPORT_AUX": bool(tauri_export_aux)}, refine=bool(do_refine and not cross_worker_mode))
             if candidate == "upet-omol":
-                validate_upet_job({**overrides, "MULT": int(mult), **cross_backend_overrides}, charge=int(charge), refine=bool(do_refine))
+                validate_upet_job({**overrides, "MULT": int(mult), **cross_backend_overrides}, charge=int(charge), refine=bool(do_refine and not cross_worker_mode))
         except ValueError as exc:
             errors.append(str(exc))
     if effective_method == "so3lr-tauri":
         try:
-            validate_tauri_job({"TAURI_SIZE": tauri_size, "TAURI_EXPORT_AUX": bool(tauri_export_aux)}, refine=bool(do_refine))
+            validate_tauri_job({"TAURI_SIZE": tauri_size, "TAURI_EXPORT_AUX": bool(tauri_export_aux)}, refine=bool(do_refine and not cross_worker_mode))
         except ValueError as exc:
             errors.append(str(exc))
     if alpb_solvent != "None" and method != "orbmol" and not mf_scan_active:
         errors.append("Add ALPB solvent is only available when Method is 'orbmol'. Select 'None' or choose 'orbmol'.")
     if selected_cross_backend_models(cross_backend_settings):
-        if method != "orbmol" or mf_scan_active or preset == "Figure refresh only":
+        if not cross_worker_mode and (method != "orbmol" or mf_scan_active or preset == "Figure refresh only"):
             errors.append("PET-OMol cross-check requires a regular OrbMol Primary Delta E series.")
+        if cross_worker_mode and str(cross_backend_settings.get("cross_model", "")).startswith("pet-omol-") and (int(charge) != 0 or int(mult) != 1):
+            errors.append("PET-OMol evaluation is limited to neutral singlets.")
     try:
         scan_indices = parse_int_list(str(module_settings["scan_indices_text"]))
     except ValueError:
@@ -4101,11 +4125,12 @@ def render_concat_submission(session: dict) -> None:
             key=save_fig_key,
             **widget_default_kwargs(save_fig_key, value=True),
         )
-        cross_backend_eligible = method == "orbmol" and not bool(do_opt)
+        cross_worker_mode = os.environ.get("MOLSCOUT_EXECUTION_MODE") == "container"
+        cross_backend_eligible = ((method in MLIP_METHODS or method in {"pyscf", "pyscf_high"}) if cross_worker_mode else method == "orbmol") and not bool(do_opt)
         cross_backend_settings = render_cross_backend_settings(
             f"{session_id}_cat",
             eligible=cross_backend_eligible,
-            allow_optpoints=False,
+            allow_optpoints=False, cross_worker=cross_worker_mode,
         )
         module_settings = render_module_settings(f"{session_id}_cat", include_initial_path_method=False)
 
@@ -4191,19 +4216,21 @@ def render_concat_submission(session: dict) -> None:
     effective_method = "orbmol+alpb" if method == "orbmol" and alpb_solvent != "None" else method
     if effective_method == "upet-omol":
         try:
-            validate_upet_job({"UPET_SIZE": upet_size, "MULT": int(mult), "ALPB_SOLVENT": alpb_solvent, **cross_backend_overrides}, charge=int(charge), refine=bool(do_refine))
+            validate_upet_job({"UPET_SIZE": upet_size, "MULT": int(mult), "ALPB_SOLVENT": alpb_solvent, **cross_backend_overrides}, charge=int(charge), refine=bool(do_refine and not cross_worker_mode))
         except ValueError as exc:
             errors.append(str(exc))
     if effective_method == "so3lr-tauri":
         try:
-            validate_tauri_job({"TAURI_SIZE": tauri_size, "TAURI_EXPORT_AUX": bool(tauri_export_aux)}, refine=bool(do_refine))
+            validate_tauri_job({"TAURI_SIZE": tauri_size, "TAURI_EXPORT_AUX": bool(tauri_export_aux)}, refine=bool(do_refine and not cross_worker_mode))
         except ValueError as exc:
             errors.append(str(exc))
     if alpb_solvent != "None" and method != "orbmol":
         errors.append("Add ALPB solvent is only available when Method is 'orbmol'. Select 'None' or choose 'orbmol'.")
     if selected_cross_backend_models(cross_backend_settings):
-        if method != "orbmol" or bool(do_opt):
-            errors.append("PET-OMol CAT cross-check requires OrbMol and structure optimization OFF.")
+        if (not cross_worker_mode and method != "orbmol") or bool(do_opt):
+            errors.append("CAT cross-check requires structure optimization OFF.")
+        if cross_worker_mode and str(cross_backend_settings.get("cross_model", "")).startswith("pet-omol-") and (int(charge) != 0 or int(mult) != 1):
+            errors.append("PET-OMol evaluation is limited to neutral singlets.")
         if cross_backend_settings.get("cross_source") in {"optpoints", "both"}:
             errors.append("Concatenation has no evaluated optpoints pair; use auto or initial_path.")
     try:
@@ -4443,6 +4470,7 @@ def render_session_jobs(session: dict) -> None:
     display_df = df[["job_id", "workflow", "status", "created_at", "notes"]].copy()
     display_df["workflow"] = [workflow_display(job) for job in jobs]
     display_df.insert(1, "method", [method_display(job) for job in jobs])
+    display_df["source"] = [job.get("source_job_id") or "-" for job in jobs]
     st.caption("Workflow: I = Initial Path, T = TSopt, R = IRC, V = Vibration/Thermo, E = Energy Refinement; - = disabled")
     display_df["created_at"] = display_df["created_at"].map(format_app_time)
 
@@ -4463,6 +4491,7 @@ def render_session_jobs(session: dict) -> None:
             "job_id": "Job ID",
             "method": "Method",
             "workflow": "Workflow",
+            "source": "Source",
             "status": "Status",
             "created_at": "Created",
             "notes": "Job Note",
@@ -4592,6 +4621,83 @@ def render_session_jobs(session: dict) -> None:
     render_job_detail(session["session_id"], target_job, jobs, target_index)
 
 
+
+def render_artifact_evaluation(job: dict) -> None:
+    from app_core.additional_jobs import trajectory_choices, stage_additional_job
+    from app_core.additional_settings import MODELS
+    if os.environ.get("MOLSCOUT_EXECUTION_MODE") != "container":
+        return
+    related = [item for item in list_jobs(job['session_id']) if item.get('source_job_id') == job['job_id']]
+    if related:
+        with st.expander("Additional calculation results", expanded=False):
+            st.dataframe(pd.DataFrame([{"Job ID": item['job_id'], "Method": method_display(item),
+                "Workflow": workflow_display(item), "Artifact": item.get('source_artifact'), "Status": item['status']}
+                for item in related]), hide_index=True)
+            # Comparison is only defined within the very same source series.
+            completed = [item for item in related if item['status'] == 'completed']
+            for artifact in sorted({item.get('source_artifact', '') for item in completed}):
+                merged = None
+                for item in completed:
+                    if item.get('source_artifact') != artifact:
+                        continue
+                    run = Path(item['output_dir'])
+                    csv_file = next((p for p in (run/'Tables/result.csv', run/'result.csv') if p.is_file()), None)
+                    if not csv_file:
+                        continue
+                    frame = pd.read_csv(csv_file)
+                    keys = ['source_frame', 'geometry_sha256', 'charge', 'multiplicity']
+                    delta = 'Delta E vs. reactant [kcal/mol]'
+                    if not set(keys + [delta]).issubset(frame.columns):
+                        continue
+                    series = frame[keys + [delta]].rename(columns={delta: f"{method_display(item)} ({item['job_id']})"})
+                    if merged is None:
+                        if 'source Delta E [kcal/mol]' in frame:
+                            series['Source Delta E'] = frame['source Delta E [kcal/mol]']
+                        merged = series
+                    else:
+                        merged = merged.merge(series, on=keys, how='outer', validate='one_to_one')
+                if merged is not None:
+                    st.caption(f"{artifact} — Delta E [kcal/mol]; vacuum MLIP unless specified otherwise. DFT profiles may use SMD.")
+                    st.dataframe(merged, hide_index=True)
+                    st.download_button("Download comparison CSV", merged.to_csv(index=False),
+                        file_name='cross_backend.csv', mime='text/csv', key=f"comparison_{job['job_id']}_{artifact}")
+    if job.get('status') != 'completed':
+        return
+    choices = trajectory_choices(job)
+    if not choices:
+        return
+    prefix = f"eval_{job['session_id']}_{job['job_id']}"
+    with st.expander("Additional calculation", expanded=False):
+        kind = st.radio("Calculation", ["Single-point Evaluation", "Energy Refinement"], key=prefix+'_kind')
+        refine = kind == 'Energy Refinement'
+        default_target = ('refinement_targets/targets.traj' if refine and 'refinement_targets/targets.traj' in choices
+                          else 'optpoints/optpoints.traj' if 'optpoints/optpoints.traj' in choices else choices[0])
+        # Independent keys retain a chosen artifact within each operation.
+        with st.form(prefix + ('_er' if refine else '_spc')):
+            artifact = st.selectbox("Target trajectory", choices, index=choices.index(default_target),
+                                    key=prefix+('_target_er' if refine else '_target_spc'))
+            options = ['pyscf_high', 'pyscf'] if refine else list(MODELS)
+            model = st.selectbox("Method / model", options, key=prefix+('_method_er' if refine else '_method_spc'))
+            forces = st.checkbox("Export forces", value=False, key=prefix+('_forces_er' if refine else '_forces_spc'))
+            auxiliary = st.checkbox("Model-specific observables (Tauri / PySCF)", value=True,
+                                    key=prefix+('_aux_er' if refine else '_aux_spc'))
+            st.caption("Charge and multiplicity are inherited from the source. MLIP evaluation is vacuum-only. "
+                       "DFT uses the current session profile; thermal corrections are reused only for exact matching structures.")
+            if refine:
+                st.caption("Select refinement_targets/targets.traj to reuse the original vibrational structures and their corrections.")
+            submit = st.form_submit_button("Add evaluation job to queue")
+        if submit:
+            try:
+                admission = storage_admission_status()
+                if not admission['allowed']:
+                    raise ValueError(admission['reason'])
+                child = stage_additional_job(job, artifact, model, refinement=refine, forces=forces, auxiliary=auxiliary)
+                enqueue_job(child)
+                ensure_worker_running()
+                st.success(f"Added to queue: {child['job_id']}")
+            except Exception as exc:
+                st.error(f"Additional calculation could not be submitted: {exc}")
+
 def render_job_results(job: dict) -> None:
     run_dir = Path(job["output_dir"])
     files = all_result_files(run_dir)
@@ -4601,6 +4707,7 @@ def render_job_results(job: dict) -> None:
         return
 
     st.caption(f"result folder: `{run_dir}`")
+    render_artifact_evaluation(job)
     result_view = section_switch(
         "result view",
         [t('Overview'), "Logs", "Json", "XYZ", "Tables", "Images"],

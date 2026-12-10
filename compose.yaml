@@ -17,11 +17,12 @@ services:
       retries: 10
 
   molscout:
-    image: molscout-legacy:local
+    image: ${MOLSCOUT_APP_IMAGE:-molscout-legacy:local}
     build:
       dockerfile: Dockerfile
       args:
         - CACHE_BUST=${CACHE_BUST:-1}
+        - INSTALL_LEGACY_MLIP=${INSTALL_LEGACY_MLIP:-1}
     container_name: molscout_app
     init: true
     restart: always
@@ -69,6 +70,16 @@ services:
     volumes:
       - ./data:/opt/MolScout/data
       - /var/run/docker.sock:/var/run/docker.sock
+
+  legacy-worker:
+    image: molscout-legacy:local
+    profiles: [legacy-image]
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        INSTALL_LEGACY_MLIP: "1"
+    command: ["python3", "-c", "print('Legacy compatibility worker; use the dispatcher')"]
 
   tauri-worker:
     image: molscout-tauri:local

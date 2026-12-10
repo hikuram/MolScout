@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from .job_runner import start_job_process, sync_job_status
+from .job_runner import start_job_process, sync_job_status, advance_refinement, stop_job
 from .paths import WORKER_PID_FILE
 from .session_manager import delete_job_files, get_job, get_session, list_jobs, reorder_session_jobs, save_job, save_session
 from .system_monitor import storage_admission_status
@@ -59,8 +59,6 @@ def queued_items_for_session(session_id: str) -> list[dict]:
 
 
 def reorder_queue_for_session(session_id: str, job_ids: list[str]) -> None:
-    session_jobs = {job["job_id"]: job for job in list_jobs(session_id)}
-    reorder_session_jobs(session_id, job_ids)
 
     def mutator(state: dict):
         queued = [item for item in state["jobs"] if item["status"] == "queued"]
@@ -74,15 +72,15 @@ def reorder_queue_for_session(session_id: str, job_ids: list[str]) -> None:
                 ordered.append(queued_by_id.pop(job_id))
         ordered.extend(queued_by_id.values())
         state["jobs"] = others + ordered + remaining
+        reorder_session_jobs(session_id, job_ids)
+        for index, job_id in enumerate(job_ids):
+            job = get_job(session_id, job_id)
+            if job and job["status"] == "queued":
+                job["queue_position"] = index + 1
+                save_job(job)
         return state
 
     mutate_queue_state(mutator)
-    for index, job_id in enumerate(job_ids):
-        if job_id in session_jobs:
-            job = session_jobs[job_id]
-            if job["status"] == "queued":
-                job["queue_position"] = index + 1
-                save_job(job)
 
 
 def delete_job_record(session_id: str, job_id: str) -> None:
@@ -94,20 +92,42 @@ def delete_job_record(session_id: str, job_id: str) -> None:
     delete_job_files(session_id, job_id)
 
 
+def request_stop_job(session_id: str, job_id: str) -> str:
+    result = "not_running"
+    def mutator(state):
+        nonlocal result
+        job = get_job(session_id, job_id)
+        if job and job.get("status") in {"running", "cancel_requested"}:
+            job = sync_job_status(job)
+            result = stop_job(job) if job.get("status") in {"running", "cancel_requested"} else "not_running"
+        return state
+    mutate_queue_state(mutator)
+    return result
+
+
 def delete_job_from_queue(session_id: str, job_id: str) -> str:
-    job = get_job(session_id, job_id)
-    if not job:
-        return "missing"
-
-    job = sync_job_status(job)
-    if job["status"] in {"running", "cancel_requested"}:
-        job["delete_requested"] = True
-        job["delete_requested_at"] = now_iso()
-        save_job(job)
-        return "deferred"
-
-    delete_job_record(session_id, job_id)
-    return "deleted"
+    result = "missing"
+    def mutator(state):
+        nonlocal result
+        job = get_job(session_id, job_id)
+        if not job:
+            return state
+        job = sync_job_status(job)
+        if job["status"] in {"running", "cancel_requested"}:
+            job.update(delete_requested=True, delete_requested_at=now_iso())
+            save_job(job)
+            result = "deferred"
+        else:
+            key = queue_key(session_id, job_id)
+            state["jobs"] = [i for i in state["jobs"] if i.get("queue_key") != key]
+            if state.get("running_job_id") == key:
+                state["running_job_id"] = None
+            result = "deleted"
+        return state
+    mutate_queue_state(mutator)
+    if result == "deleted":
+        delete_job_record(session_id, job_id)
+    return result
 
 
 def sync_queue_state() -> dict:
@@ -120,10 +140,22 @@ def sync_queue_state() -> dict:
             if match:
                 job = get_job(match["session_id"], match["job_id"])
                 if job:
-                    synced = sync_job_status(job)
+                    synced = advance_refinement(sync_job_status(job))
                     match["status"] = synced["status"]
                     if synced["status"] not in {"running", "cancel_requested"}:
                         state["running_job_id"] = None
+                        if synced["status"] == "completed" and not synced.get("delete_requested"):
+                            from .additional_jobs import automatic_evaluation
+                            try:
+                                child = automatic_evaluation(synced)
+                                if child and child.get("status") == "queued":
+                                    key = queue_key(child["session_id"], child["job_id"])
+                                    if not any(item.get("queue_key") == key for item in state["jobs"]):
+                                        state["jobs"].append({"queue_key": key, "session_id": child["session_id"],
+                                            "job_id": child["job_id"], "status": "queued", "queued_at": now_iso()})
+                            except Exception as exc:
+                                synced["cross_worker_status"] = f"Automatic evaluation not queued: {exc}"
+                                save_job(synced)
                         if synced.get("delete_requested"):
                             deferred_deletes.append((synced["session_id"], synced["job_id"]))
             else:
