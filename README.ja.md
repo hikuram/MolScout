@@ -1,5 +1,7 @@
 # MolScout
 
+> **Phase 4.1～4.3**　[IRC端点評価・XYZ貼り付け・Results / Chemiscopeからの追加計算](docs/09_followup.ja.md)。本体と各Workerを同じコードに更新してください。
+
 > **Experimental Phase 3.4-3.5:** [Artifact evaluation and same-job DFT refinement](docs/08_worker_phase3_4_5.ja.md). Update the application, dispatcher and worker images together.
 >
 > **Phase 3.1-3.3:** [Independent MLIP worker setup and migration](docs/07_worker_phase3_1_3.md). Default: Tauri-L. Read this before using the older installation instructions below. [Phase 1/2 notes](docs/06_worker_phase1_2.ja.md).

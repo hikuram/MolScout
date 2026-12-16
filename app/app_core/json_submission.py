@@ -135,6 +135,7 @@ def parse_json_config(data: bytes) -> dict[str, Any]:
         "INIT_PATH_SEARCH_ON",
         "TSOPT_ON",
         "IRC_ON",
+        "IRC_FROM_TS",
         "VIB_ON",
         "REFINE_ENERGY_ON",
         "PRESERVE_CSV_ON",

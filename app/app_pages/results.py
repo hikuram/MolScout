@@ -5,6 +5,7 @@ from __future__ import annotations
 import streamlit as st
 
 from app_ui.i18n import t
+from app_ui.followup_panel import render_followup, render_irc_summary
 
 from app_core.backend_settings import method_display, workflow_display
 from app_core.session_manager import get_job, get_session, list_jobs
@@ -72,4 +73,8 @@ if len(selected_jobs) > 1:
         width="stretch",
         height=min(210, 36 + 35 * len(selected_jobs)),
     )
+if job.get("parent_job_id"):
+    st.caption(f"Follow-up · {job['parent_job_id']} · {job.get('source_artifact', '')}")
+render_irc_summary(job)
 render_job_detail(session_id, job, jobs, job_index, show_summary=False)
+render_followup(session, job)

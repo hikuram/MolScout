@@ -425,7 +425,8 @@ def test_ui_defaults_are_off_and_forwarded_as_config():
 def test_gui_and_core_are_wired_for_both_submit_flows():
     tree = ast.parse((ROOT / "app/app_ui/views.py").read_text())
     functions = {item.name: item for item in tree.body if isinstance(item, ast.FunctionDef)}
-    for name in ("render_job_submission", "render_concat_submission"):
+    for name, submit in (("render_job_submission", "submit_path"),
+                         ("render_concat_submission", "submit_concat")):
         called = {
             node.func.id for node in ast.walk(functions[name])
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
@@ -433,8 +434,12 @@ def test_gui_and_core_are_wired_for_both_submit_flows():
         assert "render_cross_backend_settings" in called
         assert "cross_backend_config_overrides" in called
         assert "save_submit_defaults" in called
-        assert "selected_cross_backend_models" in called
-        assignments = [node.value for node in ast.walk(functions[name])
+        assert submit in called
+        submitted = {node.func.id for node in ast.walk(functions[submit])
+                     if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)}
+        assert "selected_cross_backend_models" in submitted
+        assert "cross_backend_config_overrides" in submitted
+        assignments = [node.value for node in ast.walk(functions[submit])
                        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Dict)
                        and any(isinstance(target, ast.Subscript) and isinstance(target.value, ast.Name)
                        and target.value.id == 'job' for target in node.targets)]

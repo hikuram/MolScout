@@ -153,7 +153,7 @@ def test_streamlit_population_form_reads_existing_state_without_switching_defaul
 def test_both_jobs_unpack_population_overrides_into_job_config():
     source = (PROJECT_ROOT / "app" / "app_ui" / "views.py").read_text(encoding="utf-8")
     functions = {n.name: n for n in ast.parse(source).body if isinstance(n, ast.FunctionDef)}
-    for name in ("render_job_submission", "render_concat_submission"):
+    for name in ("submit_path", "submit_concat"):
         function = functions[name]
         override_dicts = [
             node.value

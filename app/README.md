@@ -1,5 +1,7 @@
 # MolScout Streamlit App
 
+> **Phase 4.1–4.3** · [Follow-up guide (Japanese)](../docs/09_followup.ja.md). Paste XYZ into Submit, inspect IRC endpoint RMSDs in Results, or use Follow-up in Results and Chemiscope to queue a calculation or edit inherited settings in Submit. Select a row in Frame properties to reuse a specific frame. Rebuild the app and worker images together.
+
 [日本語](README.ja.md)
 
 Current application version: **v0.4.7**

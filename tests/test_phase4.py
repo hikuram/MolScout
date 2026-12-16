@@ -1,0 +1,264 @@
+"""CPU checks for endpoint evaluation, snapshots and GUI submission."""
+import json
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+from ase import Atoms
+from ase.calculators.singlepoint import SinglePointCalculator
+from ase.io import read, write
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT / "app"), str(ROOT / "core")]
+from irc_summary import aligned_rmsd, write_summary
+from app_core.artifact_manager import artifact_role_for
+from app_core.followup import prepare_followup, select_frame, CAT_PRESETS, PATH_PRESETS
+from app_core.worker_contract import make_request, worker_args
+from app_core import session_manager as sm
+
+
+def molecule(length):
+    return Atoms("COHH", positions=[[0, 0, 0], [length, 0, 0], [0, 1, 0], [0, 0, 1]])
+
+
+def test_align():
+    a = molecule(1)
+    b = a.copy()
+    b.rotate(67, (1, 3, 2))
+    b.translate([3, 4, -5])
+    assert aligned_rmsd(a, b) < 1e-12
+    b.positions[:, 0] *= -1
+    assert aligned_rmsd(a, b) > .1
+    assert aligned_rmsd(a, b, heavy=True) < 1e-12
+    assert aligned_rmsd(Atoms("H"), Atoms("H"), heavy=True) is None
+    with pytest.raises(ValueError):
+        aligned_rmsd(a, b[::-1])
+
+
+@pytest.mark.parametrize("orientation", ["irc0", "irc1", "tie", "TS", "missing"])
+def test_irc_summary(tmp_path, monkeypatch, orientation):
+    monkeypatch.chdir(tmp_path)
+    a, b = molecule(1), molecule(2)
+    write("optpoints.traj", [a] if orientation == "TS" else [a, molecule(1.5), b])
+    if orientation == "irc1":
+        a, b = b, a
+    if orientation == "tie":
+        b = a
+    endpoints = {}
+    for direction, atoms in [("forward", a), ("reverse", b)]:
+        filename = f"lmax_4_tsopt_{direction}.xyz"
+        write(filename, atoms)
+        endpoints[direction] = {"xyz": filename}
+        assert artifact_role_for(Path(filename)) == "irc_endpoint"
+    write_summary([{"endpoints": endpoints}], "optpoints.traj" if orientation != "missing" else None)
+    data = json.loads(Path("irc_summary.json").read_text())
+    record = data["paths"][0]
+    if orientation in ("TS", "missing"):
+        assert data["reference"] is None and "rmsd_to_optpoints" not in record
+    else:
+        assert record.get("preferred_path") == (None if orientation == "tie" else orientation)
+        assert record["rmsd_to_optpoints"]["forward"]["R"]["heavy_A"] == pytest.approx(.5 if orientation == "irc1" else 0)
+
+
+@pytest.fixture
+def parent(tmp_path):
+    out = tmp_path / "parent" / "run_output"
+    out.mkdir(parents=True)
+    frames = []
+    for length, energy in [(1, 4), (1.3, 6), (2, -2)]:
+        atoms = molecule(length)
+        atoms.calc = SinglePointCalculator(atoms, energy=energy)
+        frames.append(atoms)
+    write(out / "path.traj", frames)
+    write(out / "single.xyz", frames[-1])
+    (out / "resolved_config.json").write_text(json.dumps(dict(
+        CALC_TYPE="orbmol+alpb", MULT=1, CHARGE=0, ALPB_SOLVENT="water",
+        ORBMOL_VERSION="v1", THERMO_TEMPERATURE=321., OPT_FMAX=.03, FIXED_ATOMS=[1],
+        DEVICE="cpu", INIT_PATH_METHOD="NEB", TSOPT_ON=False, IRC_ON=False,
+        PYSCF_CONFIG_FILE="/old/path", TBLITE_METHOD="GFN2-xTB")))
+    (out.parent / "pyscf_config.json").write_text('{"origin":"parent"}')
+    return dict(session_id="test", job_id="original", status="completed", output_dir=str(out),
+                method="orbmol+alpb", config_overrides={"CROSS_WORKER_MODEL": "tauri-l"})
+
+
+def test_selection(parent):
+    frames = read(Path(parent["output_dir"]) / "path.traj", index=":")
+    assert [select_frame(frames, how) for how in ("Last", "Maximum energy", "Minimum energy", "Frame index")] == [2, 1, 2, 0]
+    with pytest.raises(ValueError):
+        select_frame(frames, "Frame index", -1)
+    with pytest.raises(ValueError):
+        select_frame([molecule(1)], "Maximum energy")
+    with pytest.raises(ValueError):
+        prepare_followup(parent, "CAT", [("../path.traj", "All frames", 0)], {}, container=True)
+
+
+@pytest.fixture
+def gui(monkeypatch, tmp_path):
+    pytest.importorskip("streamlit")
+    from app_ui import views
+    from app_ui.followup_panel import queue_followup
+    monkeypatch.setenv("MOLSCOUT_EXECUTION_MODE", "container")
+    monkeypatch.setattr(sm, "SESSIONS_DIR", tmp_path)
+    monkeypatch.setattr(sm, "write_job_payload", lambda job: None)
+    monkeypatch.setattr(sm, "list_job_payloads", lambda sid: [])
+    monkeypatch.setattr(sm, "get_session", lambda sid: None)
+    monkeypatch.setattr(views, "list_existing_inputs", lambda sid: [])
+    monkeypatch.setattr(views, "list_session_files", lambda *a: [])
+    monkeypatch.setattr(views, "ensure_worker_running", lambda: None)
+    monkeypatch.setattr(views, "storage_admission_status", lambda: {"allowed": True})
+    queued = []
+    monkeypatch.setattr(views, "enqueue_jobs", queued.extend)
+    monkeypatch.setattr(views, "enqueue_job", queued.append)
+    return views, queue_followup, queued
+
+
+def make_draft(views, parent, preset):
+    how = "All frames" if preset in ("Single point", "CAT") else "Maximum energy"
+    selection = [("path.traj", how, 0)]
+    if preset in ("Path search", "CAT"):
+        selection.append(("single.xyz", "Last", 0))
+    defaults = views.CONCAT_SUBMIT_DEFAULTS if preset in CAT_PRESETS else views.PATH_SUBMIT_DEFAULTS
+    return prepare_followup(parent, preset, selection, defaults, container=True)
+
+
+@pytest.mark.parametrize("preset", [*PATH_PRESETS, *CAT_PRESETS])
+def test_immediate_job(gui, parent, preset):
+    views, queue, queued = gui
+    draft = make_draft(views, parent, preset)
+    session = dict(session_id="test", pyscf_config={"origin":"session"})
+    (Path(parent["output_dir"]) / "path.traj").unlink()
+    queue(session, draft)
+    assert len(queued) == 1
+    job, = queued
+    root = Path(job["output_dir"]).parent
+    args = worker_args(make_request(job, root), root)
+    assert job["parent_job_id"] == "original" and "source_job_id" not in job
+    assert args.method == "orbmol+alpb" and args.temperature == 321.
+    assert json.loads((root / "pyscf_config.json").read_text()) == {"origin":"parent"}
+    cfg = json.loads(Path(args.config).read_text())
+    assert cfg["ALPB_SOLVENT"] == "water" and cfg["ORBMOL_VERSION"] == "v1"
+    assert cfg["DEVICE"] == "cpu" and cfg["FIXED_ATOMS"] == [1]
+    assert cfg["INIT_RECALC_MODE_ON"] and cfg["OPT_FMAX"] == .03
+    assert cfg["PYSCF_CONFIG_FILE"] == str(root / "pyscf_config.json")
+    assert json.loads(Path(job["manifest_path"]).read_text())["source_job"]["inputs"] == draft["sources"]
+    assert all(Path(p).is_relative_to(root / "inputs") for p in job["inputs"])
+    if preset in CAT_PRESETS:
+        assert cfg["REFINE_INPUT_ON"] == (preset == "Geometry optimization")
+        assert len(read(args.catfiles[0], index=":")) == (1 if preset == "Geometry optimization" else 3)
+        assert len(args.catfiles) == (2 if preset == "CAT" else 1)
+    else:
+        assert {k for k,v in job["workflow_steps"].items() if v} == PATH_PRESETS[preset][1]
+        assert bool(cfg.get("IRC_FROM_TS")) == (preset == "IRC from optimized TS")
+        assert read(args.input or args.reactant).get_distance(0,1) == pytest.approx(1.3)
+        if preset == "Path search":
+            assert cfg["INIT_PATH_METHOD"] == "NEB" and args.reactant != args.product
+            assert cfg["CROSS_WORKER_MODEL"] == "tauri-l"
+
+
+def submit_app(monkeypatch):
+    from streamlit.testing.v1 import AppTest
+    from app_ui import sidebar
+    monkeypatch.setattr(sidebar, "get_selected_session", lambda: {"session_id": "test"})
+    return AppTest.from_file(str(ROOT / "app/app_pages/submit.py"), default_timeout=15)
+
+
+@pytest.mark.parametrize("preset", ["TS optimization", "IRC from optimized TS", "Geometry optimization", "Path search"])
+def test_prefill(gui, parent, preset, monkeypatch):
+    views, _, queued = gui
+    app = submit_app(monkeypatch)
+    app.session_state["followup_prefill"] = make_draft(views, parent, preset)
+    app.run()
+    assert not app.exception
+    assert "followup_prefill" not in app.session_state
+    assert not queued
+    prefix = "test_cat" if preset in CAT_PRESETS else "test"
+    assert app.selectbox(key=prefix + "_method").value == "orbmol"
+    assert app.number_input(key=prefix + "_temp").value == 321.
+    app.number_input(key=prefix + "_temp").set_value(330.)
+    next(b for b in app.button if b.label == "Add job to queue").click().run()
+    assert not app.exception and not app.error
+    job, = queued
+    assert job["temperature"] == 330. and job["method"] == "orbmol+alpb"
+    if preset not in CAT_PRESETS:
+        assert {k for k,v in job["workflow_steps"].items() if v} == PATH_PRESETS[preset][1]
+
+
+def test_xyz_guard(gui, monkeypatch):
+    app = submit_app(monkeypatch).run()
+    (app.get("segmented_control") or app.get("button_group"))[1].select("Paste XYZ").run()
+    text = "2\n\nH 0 0 0\nH 0 0 0.8"
+    app.text_area[0].input(text).run()
+    app.selectbox[0].select("Full workflow").run()
+    assert app.text_area[0].value == text and not app.warning
+    app.selectbox[0].select("IRC workflow only").run()
+    assert app.warning and app.selectbox[0].value == "Full workflow"
+    app.button(key="test_change_False").click().run()
+    assert app.text_area[0].value == text
+    (app.get("segmented_control") or app.get("button_group"))[0].select("File concatenation").run()
+    app.button(key="test_change_True").click().run()
+    assert not app.exception and not app.text_area
+    (app.get("segmented_control") or app.get("button_group"))[1].select("Paste XYZ").run()
+    app.text_area[0].input(text + "\n" + text).run()
+    next(b for b in app.button if b.label == "Add job to queue").click().run()
+    assert not app.error and not app.exception
+    assert len(read(gui[2][0]["inputs"][0], index=":")) == 2
+
+
+def test_selected_frame_to_submit(gui, parent, monkeypatch):
+    from streamlit.testing.v1 import AppTest
+    from app_ui import sidebar
+    import streamlit as st
+    session = {"session_id": "test"}
+    monkeypatch.setattr(sidebar, "get_selected_session", lambda: session)
+    monkeypatch.setattr(st, "switch_page", lambda path: st.session_state.update(page=path))
+    app = AppTest.from_string(f"""
+import streamlit as st
+from app_ui.followup_panel import render_followup
+from app_ui.i18n import set_language
+set_language("ja")
+if 'page' in st.session_state:
+    exec(open({str(ROOT / 'app/app_pages/submit.py')!r}, encoding='utf-8').read())
+else:
+    render_followup({session!r}, {parent!r}, preferred=["path.traj"], frame=1)
+""", default_timeout=15).run()
+    assert not app.exception
+    assert app.number_input[0].value == 1
+    next(b for b in app.button if b.label == "Submitで編集").click().run()
+    assert app.session_state["page"] == "app_pages/submit.py"
+    app.run()
+    assert not app.exception
+    assert app.checkbox(key="test_cat_do_opt").value
+    assert app.session_state["test_followup"]["sources"] == [{"artifact":"path.traj", "frame":1}]
+    assert not gui[2]
+
+
+def test_direct_irc_rejects_multiple_frames(gui, parent, monkeypatch):
+    app = submit_app(monkeypatch)
+    app.session_state["followup_prefill"] = make_draft(gui[0], parent, "IRC from optimized TS")
+    app.run()
+    (app.get("segmented_control") or app.get("button_group"))[1].select("Paste XYZ").run()
+    app.button(key="test_change_True").click().run()
+    text = "2\n\nH 0 0 0\nH 0 0 0.8\n"
+    app.text_area[0].input(text * 2).run()
+    next(b for b in app.button if b.label == "Add job to queue").click().run()
+    assert not app.exception
+    assert any("Exactly one" in e.value for e in app.error)
+    assert not gui[2]
+
+
+def test_cross_followup(gui, parent, monkeypatch):
+    from app_core import additional_jobs
+    from app_ui import followup_panel as panel
+    monkeypatch.setattr(panel, "storage_admission_status", lambda: {"allowed": True})
+    monkeypatch.setattr(panel, "enqueue_job", gui[2].append)
+    monkeypatch.setattr(additional_jobs, "get_session", lambda sid: {"pyscf_config":{"origin":"new"}})
+    monkeypatch.setattr(panel.st, "page_link", lambda *args, **kwargs: None)
+    panel._queue_cross(parent, "path.traj", "tauri-m", True, True)
+    job, = gui[2]
+    root = Path(job["output_dir"]).parent
+    assert make_request(job, root)["worker"] == "tauri"
+    assert job["config_overrides"]["EVALUATION_FORCES"]
+    assert json.loads((root / "pyscf_config.json").read_text())["origin"] == "parent"
+    assert job["source_job_id"] == "original"
+    assert Path(job["inputs"][0]).read_bytes() == (Path(parent["output_dir"]) / "path.traj").read_bytes()

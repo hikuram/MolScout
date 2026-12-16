@@ -31,6 +31,7 @@ from ase_calculators import make_calculator, get_pyscf_profile, get_solvation_in
 from traj_utils import extract_peaks_from_traj, traj_to_xyz, write_energies, \
     split_traj_to_xyz, generate_path_concat, normalize_single_input_to_traj
 from utils import log, read
+from irc_summary import write_summary
 from config_manager import apply_config, apply_config_file, config_to_dict, save_config
 from input_validation import (
     error as validation_error,
@@ -371,10 +372,15 @@ def process_local_maxima():
     log("Info", f"Detected {len(peak_files)} peak(s) including endpoints.")
     single_input = not g.INIT_PATH_SEARCH_ON and len(df_new) == 1 and len(peak_files) == 1
     direct_ts_mode = single_input and g.TSOPT_ON
+    direct_irc = g.IRC_ON and not g.TSOPT_ON and getattr(g, "IRC_FROM_TS", False)
+    if direct_irc and not single_input:
+        raise ValueError("IRC_FROM_TS requires exactly one input TS structure.")
     direct_ts_file = None
     if direct_ts_mode:
         g.HIGHEST_PEAK_FILE = peak_files[0]
         log("TS", "Single-frame input: direct TS optimization (no reactant reference).")
+    elif direct_irc:
+        log("IRC", "Using the supplied TS without re-optimization.")
     elif single_input and g.IRC_ON:
         log("Warn", "Skipping IRC: single-frame input requires TSOPT_ON.")
 
@@ -391,11 +397,11 @@ def process_local_maxima():
             log("Warn", f"An error occurred while writing {g.R_CSV}: {e}")
 
     # Sub-iteration 1: ignore endpoints except for an explicitly requested
-    # direct TS optimization of one input structure (not a generated path).
-    irc_trajs_str = ""
+    # single TS optimization or IRC from a supplied optimized TS.
+    irc_records = []
     t_tsopt_irc_start = timepfc()
     for i, peak_file in enumerate(peak_files):
-        if not direct_ts_mode and (i == 0 or i == len(peak_files) - 1):
+        if not (direct_ts_mode or direct_irc) and (i == 0 or i == len(peak_files) - 1):
             continue
 
         base_name = os.path.splitext(peak_file)[0]
@@ -423,25 +429,21 @@ def process_local_maxima():
 
         # == Run IRC ===================
         if g.IRC_ON:
-            target_xyz = base_name + "_tsopt.xyz"
-            
-            if (g.TSOPT_ON and not tsopt_succeeded) or not os.path.exists(target_xyz):
+            target_xyz = peak_file if direct_irc else base_name + "_tsopt.xyz"
+            if not (direct_irc or tsopt_succeeded) or not os.path.exists(target_xyz):
                 log("Warn", f"Skipping IRC for {base_name} (No successful TS structure).")
                 write_result(['time_IRC [s]', 'deltaE_irc0 [kcal/mol]', 'deltaE_irc1 [kcal/mol]'], [None, None, None])
             else:
                 t_irc_start = timepfc()
                 log("IRC", f"Running IRC for {base_name} ...")
+                record = {"ts_xyz": target_xyz, "source_frame": idx, "endpoints": {}, "trajectories": {}}
+                irc_records.append(record)
                 try:
-                    irc_result = irc_img(target_xyz)
-                    
-                    if os.path.exists(base_name + "_tsopt_irc0/irc.traj"):
-                        write_energies(base_name + "_tsopt_irc0/irc.traj")
-                        irc_trajs_str += f" {g.CURRENT_DIR}/{base_name}_tsopt_irc0/irc.traj"
-                    if os.path.exists(base_name + "_tsopt_irc1/irc.traj"):
-                        write_energies(base_name + "_tsopt_irc1/irc.traj")
-                        irc_trajs_str += f" {g.CURRENT_DIR}/{base_name}_tsopt_irc1/irc.traj"
-                        
+                    irc_result = irc_img(target_xyz, record)
+                    for path in record["trajectories"].values():
+                        write_energies(path["file"])
                 except Exception as e:
+                    record["error"] = str(e)
                     log("Warn", f"IRC failed for {base_name}: {e}")
                     irc_result = [None, None]
                     
@@ -456,9 +458,6 @@ def process_local_maxima():
     t_tsopt_irc = timepfc() - t_tsopt_irc_start
     txt = f"* TSopt/IRC_Total       | {t_tsopt_irc:>12.2f} s  *\n"
     write_line(g.TIME_LOG_NAME, txt)
-    if irc_trajs_str.strip():
-        g.SUGGESTIONS.append(f"python3 cattraj.py -i{irc_trajs_str} -o {g.CURRENT_DIR}/irc_cat/irc_cat.traj")
-
     # Optional workflow: pick representative optimized points for thermochemistry.
     vib_files = peak_files
     if direct_ts_mode:
@@ -495,6 +494,12 @@ def process_local_maxima():
             df_new = pd.read_csv(optpoints_csv)
             g.R_CSV = optpoints_csv
 
+    if irc_records:
+        try:
+            write_summary(irc_records, "optpoints/optpoints.traj" if g.PICK_OPTPOINTS_ON else None)
+        except Exception as exc:
+            log("Warn", f"Could not write IRC diagnostics: {exc}")
+
     if g.VIB_ON or g.REFINE_ENERGY_ON:
         if g.PICK_OPTPOINTS_ON:
             log("Thermo", "Vibration/refinement targets: selected optimized structures.")
@@ -520,7 +525,7 @@ def process_local_maxima():
             t_vib_start = timepfc()
             log("Vib", f"Running vibrations for {base_name} ...")
             try:
-                is_ts_point = direct_ts_mode or (i != 0 and i != len(vib_files) - 1)
+                is_ts_point = direct_ts_mode or direct_irc or (i != 0 and i != len(vib_files) - 1)
                 vib_result, energy_ll_vib_kcal, thermal_corr_G = vib_img(
                     base_name + ".xyz", is_ts=is_ts_point
                 )
@@ -1138,7 +1143,7 @@ def tsopt_img(xyz_name: str) -> Atoms:
 
 
 # Run IRC with Sella
-def irc_img(xyz_name: str) -> List[float]:
+def irc_img(xyz_name: str, record: dict) -> List[float]:
     img = read(xyz_name)
     img_name = os.path.splitext(xyz_name)[0]
     img.info["charge"] = g.CHARGE
@@ -1155,35 +1160,47 @@ def irc_img(xyz_name: str) -> List[float]:
         dx=g.IRC_DX_INIT, max_dx=g.IRC_DX_MAX, min_dx=g.IRC_DX_MIN,
         eta=1e-4, gamma=0.4
     )
-    opt.run(fmax=1e-2, steps=1000, direction='forward')
-    write(img_name+"_forward.xyz", img)
-    hoge = read(img_name+"_irc.traj", index=':')[::-1]
-    
-    opt.run(fmax=1e-2, steps=1000, direction='reverse')
-    write(img_name+"_reverse.xyz", img)
-    fuga = read(img_name+"_irc.traj", index=':')[len(hoge):]
-    
-    rearr_images = hoge + fuga
-    tgt_dir = img_name+"_irc0"
-    if not os.path.exists(tgt_dir):
-        os.mkdir(tgt_dir)
-    write(tgt_dir+"/irc.traj", rearr_images)
-    traj_to_xyz(rearr_images, tgt_dir+"/irc.traj.xyz")
-    log("I/O", f"Wrote {tgt_dir}/irc.traj")
-    
-    rearr_images.reverse()
-    tgt_dir = img_name+"_irc1"
-    if not os.path.exists(tgt_dir):
-        os.mkdir(tgt_dir)
-    write(tgt_dir+"/irc.traj", rearr_images)
-    traj_to_xyz(rearr_images, tgt_dir+"/irc.traj.xyz")
-    log("I/O", f"Wrote {tgt_dir}/irc.traj")
-    
-    rearr_energies = []
-    for rimg in rearr_images:
-        rearr_energies.append(rimg.get_potential_energy())
-    deltaE_irc0 = g.EV_TO_KCAL_MOL * (max(rearr_energies) - rearr_energies[-1])
-    deltaE_irc1 = g.EV_TO_KCAL_MOL * (max(rearr_energies) - rearr_energies[0])
+    ts_positions = img.positions.copy()
+    for direction in ("forward", "reverse"):
+        converged = bool(opt.run(fmax=1e-2, steps=1000, direction=direction))
+        xyz = f"{img_name}_{direction}.xyz"
+        img.info.update(irc_direction=direction, irc_steps=opt.accepted_steps, irc_converged=converged)
+        write(xyz, img)
+        for key in ("irc_direction", "irc_steps", "irc_converged"):
+            img.info.pop(key)
+        frames = read(img_name + "_irc.traj", index=":")
+        energy = float(frames[-1].get_potential_energy())
+        record["endpoints"][direction] = {
+            "xyz": xyz, "converged": converged, "steps": int(opt.accepted_steps),
+            "energy_eV": energy if np.isfinite(energy) else None,
+        }
+        if direction == "forward":
+            forward = frames
+
+    # Use the actual split, independent of step counters and energy extrema.
+    rearr_images = forward[::-1] + frames[len(forward):]
+    ts_frame = len(forward) - 1
+    if not np.allclose(forward[0].positions, ts_positions, rtol=0, atol=1e-7):
+        ts_frame = None
+        log("Warn", "Initial trajectory frame differs from TS. TS index unavailable.")
+    for orientation in ("irc0", "irc1"):
+        if orientation == "irc1":
+            rearr_images.reverse()
+            if ts_frame is not None:
+                ts_frame = len(rearr_images) - 1 - ts_frame
+        tgt_dir = f"{img_name}_{orientation}"
+        os.makedirs(tgt_dir, exist_ok=True)
+        filename = tgt_dir + "/irc.traj"
+        write(filename, rearr_images)
+        traj_to_xyz(rearr_images, filename + ".xyz")
+        record["trajectories"][orientation] = {"file": filename, "ts_frame": ts_frame}
+        log("I/O", f"Wrote {filename}")
+
+    # Preserve the historical peak-based barriers. The actual TS index is
+    # stored separately so re-evaluation never redefines the TS geometry.
+    peak = max(frame.get_potential_energy() for frame in rearr_images)
+    deltaE_irc0 = g.EV_TO_KCAL_MOL * (peak - forward[-1].get_potential_energy())
+    deltaE_irc1 = g.EV_TO_KCAL_MOL * (peak - frames[-1].get_potential_energy())
     
     g.SUGGESTIONS.append(f"ase gui {g.CURRENT_DIR}/{img_name}_irc0/irc.traj")
     g.SUGGESTIONS.append(f"ase gui {g.CURRENT_DIR}/{img_name}_irc1/irc.traj")
@@ -1926,7 +1943,7 @@ def csv_has_missing_initial_energies(csv_file):
 
 
 def write_cat_initial_energies(traj_name, csv_name):
-    if g.CALC_TYPE in {"so3lr-tauri", "upet-omol"}:
+    if getattr(g, "INIT_RECALC_MODE_ON", False) or g.CALC_TYPE in {"so3lr-tauri", "upet-omol"}:
         write_energies(traj_name, csv_name, energy_recalc=True)
         return
     write_energies(traj_name, csv_name)

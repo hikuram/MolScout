@@ -22,6 +22,8 @@ import streamlit as st
 
 from app_ui.i18n import t, tf
 from app_ui.log_viewer import render_log_viewer
+from app_ui.submit_inputs import guard_change, request_reset, require_one_frame, show_snapshot, xyz_input
+from app_core.followup import attach_parent
 
 from app_core.archive_manager import (
     build_job_archive,
@@ -450,6 +452,9 @@ def sync_workflow_dependent_state(session_id: str, preset: str) -> None:
     if st.session_state.get(tracker_key) == preset:
         return
 
+    if st.session_state.get(f"{session_id}_followup"):
+        st.session_state[tracker_key] = preset
+        return
     path_prefix = f"{session_id}_path"
     st.session_state[f"{path_prefix}_init_path_method"] = "DMF"
     reset_initial_path_detail_settings(path_prefix)
@@ -461,7 +466,7 @@ def sync_workflow_dependent_state(session_id: str, preset: str) -> None:
     st.session_state[f"{session_id}_alpb_solvent"] = "None"
     st.session_state[f"{session_id}_tblite"] = "hybrid"
     st.session_state[f"{session_id}_tblite_accuracy"] = DEFAULT_TBLITE_ACCURACY
-    st.session_state[f"{session_id}_source_mode"] = t('Upload new files')
+
     st.session_state[tracker_key] = preset
 
 
@@ -1299,7 +1304,7 @@ def current_scan_coordinate_from_source(
             if reactant_path is None:
                 return None, t('Sample reactant XYZ was not found.')
             text = reactant_path.read_text(encoding="utf-8")
-        elif source_mode == t('Upload new files') and reactant_file is not None:
+        elif reactant_file is not None:
             text = reactant_file.getvalue().decode("utf-8", errors="replace")
         else:
             return None, None
@@ -2394,13 +2399,14 @@ def render_module_settings(
     return values
 
 
-def section_switch(label: str, options: list[str], *, key: str, captions: dict[str, str] | None = None) -> str:
+def section_switch(label: str, options: list[str], *, key: str, captions: dict[str, str] | None = None, guard_session=None) -> str:
     if key not in st.session_state or st.session_state.get(key) not in options:
         st.session_state[key] = options[0]
+    callback = dict(on_change=guard_change, args=(guard_session, key, st.session_state[key])) if guard_session else {}
     if hasattr(st, "segmented_control"):
-        choice = st.segmented_control(label, options, key=key, label_visibility="collapsed")
+        choice = st.segmented_control(label, options, key=key, label_visibility="collapsed", **callback)
     else:
-        choice = st.radio(label, options, horizontal=True, key=key, label_visibility="collapsed")
+        choice = st.radio(label, options, horizontal=True, key=key, label_visibility="collapsed", **callback)
     if captions:
         st.caption(captions.get(choice, ""))
     return choice
@@ -3195,7 +3201,6 @@ def render_session_config(session: dict) -> None:
 
 def render_job_submission(session: dict) -> None:
     session_id = session["session_id"]
-    owner_label = session.get("owner_label", "anonymous")
     sample_cases = list_sample_cases()
     existing_inputs = list_existing_inputs(session_id)
     existing_result_files = list_session_files(session_id, TABLE_EXTENSIONS)
@@ -3210,6 +3215,7 @@ def render_job_submission(session: dict) -> None:
         force=path_reset_applied,
     )
     if path_reset_applied:
+        st.session_state[f"{session_id}_from_ts"] = False
         for key in list(st.session_state.keys()):
             if key.startswith(f"{session_id}_additional_primary_") or key in {
                 f"{session_id}_extra_orbmol_version", f"{session_id}_extra_tauri_size", f"{session_id}_extra_upet_size"
@@ -3228,12 +3234,26 @@ def render_job_submission(session: dict) -> None:
     source_key = f"{session_id}_source_mode"
     
     with selector_cols[0]:
-        preset = st.selectbox("Workflow preset", list(WORKFLOW_LABELS.keys()), key=workflow_key, format_func=lambda value: WORKFLOW_DISPLAY_LABELS.get(value, value))
-        st.caption(t(WORKFLOW_LABELS[preset]["help"]))
+        preset = st.selectbox(
+            "Workflow preset", list(WORKFLOW_LABELS), key=workflow_key,
+            on_change=guard_change, args=(session_id, workflow_key, st.session_state[workflow_key]),
+            format_func=lambda value: WORKFLOW_DISPLAY_LABELS.get(value, value),
+        )
+        if st.session_state.get(f"{session_id}_followup"):
+            st.caption(t("Check the selected workflow steps below."))
+        else:
+            st.caption(t(WORKFLOW_LABELS[preset]["help"]))
         
     mode = WORKFLOW_LABELS[preset]["input_mode"]
     sync_workflow_dependent_state(session_id, preset)
     source_options = [t('Upload new files')]
+    if mode != "single_input_with_result":
+        source_options.append(t("Paste XYZ"))
+    draft = st.session_state.get(f"{session_id}_followup")
+    if draft and not draft["cat"]:
+        source_options.append(t("Follow-up"))
+    else:
+        draft = None
     if mode == "reactant_product" and sample_cases:
         source_options.append(t('Use built-in sample'))
     elif mode != "reactant_product" and existing_inputs:
@@ -3245,9 +3265,9 @@ def render_job_submission(session: dict) -> None:
         
     with selector_cols[1]:
         if hasattr(st, "segmented_control"):
-            source_mode = st.segmented_control("input source", source_options, key=source_key)
+            source_mode = st.segmented_control("input source", source_options, key=source_key, on_change=guard_change, args=(session_id, source_key, st.session_state[source_key]))
         else:
-            source_mode = st.radio("input source", source_options, key=source_key, horizontal=True)
+            source_mode = st.radio("input source", source_options, key=source_key, horizontal=True, on_change=guard_change, args=(session_id, source_key, st.session_state[source_key]))
 
     sync_workflow_step_state(session_id, preset, mode)
     step_keys = {name: workflow_step_key(session_id, name) for name in WORKFLOW_STEP_FIELDS}
@@ -3258,7 +3278,25 @@ def render_job_submission(session: dict) -> None:
     path_prefix = f"{session_id}_path"
     refine_input_key = f"{session_id}_refine_input_on"
 
-    if source_mode != t('Upload new files'):
+    if source_mode != t("Follow-up"):
+        draft = None
+    if source_mode == t("Follow-up"):
+        draft, inputs = show_snapshot(draft)
+        if mode == "reactant_product":
+            reactant_file, product_file = inputs
+        else:
+            input_file, = inputs
+    elif source_mode == t("Paste XYZ"):
+        st.caption(t("Include the atom count and a comment line (which may be empty)."))
+        if mode == "reactant_product":
+            cols = st.columns(2)
+            with cols[0]:
+                reactant_file = xyz_input(session_id, "reactant.xyz")
+            with cols[1]:
+                product_file = xyz_input(session_id, "product.xyz", disabled=st.session_state.get(f"{path_prefix}_init_path_method") == "SCAN")
+        else:
+            input_file = xyz_input(session_id, "input.xyz")
+    elif source_mode != t('Upload new files'):
         st.markdown("**1. Input files (Select existing)**")
         with st.container(border=True):
             if mode == "reactant_product":
@@ -3364,6 +3402,10 @@ def render_job_submission(session: dict) -> None:
                 input_file = cols[0].file_uploader(t('Input `.traj` or `.xyz`'), type=["traj", "xyz"], key=f"{session_id}_fig_input")
                 result_file = cols[1].file_uploader(t('Existing result CSV'), type=["csv"], key=f"{session_id}_fig_csv")
 
+    if mode == "reactant_product" and st.session_state.get(f"{path_prefix}_init_path_method") == "SCAN":
+        product_file = None
+        if draft:
+            draft = {**draft, "sources": draft["sources"][:1]}
     st.markdown("**2. Method Settings**")
     with st.container(border=True):
         live_cols = st.columns([1, 2.4])
@@ -3457,6 +3499,11 @@ def render_job_submission(session: dict) -> None:
             )
             if mode != "reactant_product":
                 do_path = False
+        from_ts = False
+        if mode == "single_input":
+            from_ts = st.checkbox(t("Allow IRC without TS optimization for one supplied TS"),
+                                  key=f"{session_id}_from_ts",
+                                  **widget_default_kwargs(f"{session_id}_from_ts", value=False))
 
         st.markdown("**4. Calculation Parameters**")
         with st.container(border=True):
@@ -3487,7 +3534,7 @@ def render_job_submission(session: dict) -> None:
             result_key = f"{session_id}_res"
             result_name = Path(st.text_input("result CSV name", key=result_key, **widget_default_kwargs(result_key, value="result.csv"))).name
         with output_cols[1]:
-            note = st.text_input("job note", value="", key=f"{session_id}_note")
+            note = st.text_input("job note", key=f"{session_id}_note")
         population_settings = render_population_output_settings(session_id)
         tauri_prefix = session_id
         tauri_size = str(st.session_state.get(f"{tauri_prefix}_tauri_size", DEFAULT_TAURI_SIZE))
@@ -3540,7 +3587,8 @@ def render_job_submission(session: dict) -> None:
             submitted = st.form_submit_button(t('Add job to queue'), type="primary", icon=":material/queue:")
 
     if reset_defaults_pressed:
-        st.session_state[submit_reset_pending_key(session_id, PATH_SUBMIT_SECTION)] = True
+        request_reset(session_id, submit_reset_pending_key(session_id, PATH_SUBMIT_SECTION),
+                      preset, path_defaults["preset"])
         st.rerun()
 
     if save_defaults_pressed:
@@ -3615,6 +3663,40 @@ def render_job_submission(session: dict) -> None:
     if not submitted:
         return
 
+    submit_path(
+        session=session, method=method, orbmol_version=orbmol_version, tauri_size=tauri_size,
+        upet_size=upet_size, tauri_export_aux=tauri_export_aux, alpb_solvent=alpb_solvent, tblite_method=tblite_method,
+        tblite_accuracy=tblite_accuracy, charge=charge, mult=mult, temp=temp,
+        result_name=result_name, note=note, population_settings=population_settings, cross_backend_settings=cross_backend_settings,
+        module_settings=module_settings, save_fig_on=save_fig_on, do_vib=do_vib, do_refine=do_refine,
+        source_mode=source_mode, draft=draft, preset=preset, mode=mode,
+        do_path=do_path, do_ts=do_ts, do_irc=do_irc, from_ts=from_ts,
+        refine_input_on=refine_input_on, pick_optpoints_on=pick_optpoints_on, reactant_file=reactant_file, product_file=product_file,
+        input_file=input_file, result_file=result_file, sample_case=sample_case, existing_input=existing_input,
+        existing_result=existing_result, additional_methods=additional_methods, extra_orbmol_version=extra_orbmol_version, extra_tauri_size=extra_tauri_size,
+        extra_upet_size=extra_upet_size,
+    )
+
+
+def submit_path(*,
+        session, method, orbmol_version, tauri_size,
+        upet_size, tauri_export_aux, alpb_solvent, tblite_method,
+        tblite_accuracy, charge, mult, temp,
+        result_name, note, population_settings, cross_backend_settings,
+        module_settings, save_fig_on, do_vib, do_refine,
+        source_mode, draft, preset, mode,
+        do_path, do_ts, do_irc, from_ts,
+        refine_input_on, pick_optpoints_on, reactant_file, product_file,
+        input_file, result_file, sample_case, existing_input,
+        existing_result, additional_methods, extra_orbmol_version, extra_tauri_size,
+        extra_upet_size,
+):
+    session_id = session["session_id"]
+    owner_label = session.get("owner_label", "anonymous")
+    cross_worker_mode = os.environ.get("MOLSCOUT_EXECUTION_MODE") == "container"
+    profile = (draft or {}).get("pyscf_config") or session.get("pyscf_config") or default_pyscf_config()
+    use_files = source_mode in (t("Upload new files"), t("Paste XYZ"), t("Follow-up"))
+    mf_scan_active = module_settings["init_path_method"] == "SCAN" and bool(module_settings.get("scan_mf_on"))
     errors: list[str] = []
     try:
         population_overrides = population_config_overrides(population_settings)
@@ -3696,11 +3778,13 @@ def render_job_submission(session: dict) -> None:
         fixed_atoms = []
     if not any([do_path, do_ts, do_irc, do_vib, do_refine]) and preset != "Figure refresh only":
         errors.append(t('Select at least one workflow step.'))
+    if do_irc and not do_ts and not (from_ts and mode == "single_input"):
+        errors.append(t("Select TS Opt or explicitly supply one optimized TS for IRC."))
     is_scan = module_settings["init_path_method"] == "SCAN"
     if mode == "reactant_product":
         if not do_path:
             errors.append(t('Enable Initial Path for reactant/product workflows.'))
-        if source_mode == t('Upload new files'):
+        if use_files:
             if reactant_file is None:
                 errors.append(t('Reactant file (Initial XYZ) is required.'))
             elif product_file is None and not is_scan:
@@ -3710,12 +3794,12 @@ def render_job_submission(session: dict) -> None:
             if reactant_path is None or (product_path is None and not is_scan):
                 errors.append(t('The selected sample case is incomplete.'))
     elif mode == "single_input":
-        if source_mode == t('Upload new files') and input_file is None:
+        if use_files and input_file is None:
             errors.append(t('An input trajectory or XYZ file is required.'))
         if source_mode == t('Use existing session file') and existing_input is None:
             errors.append(t('Select an existing `.traj` or `.xyz` file from this session.'))
     else:
-        if source_mode == t('Upload new files'):
+        if use_files:
             if input_file is None:
                 errors.append(t('An input trajectory or XYZ file is required.'))
             if result_file is None:
@@ -3737,9 +3821,8 @@ def render_job_submission(session: dict) -> None:
         ),
         "ALPB_SOLVENT": str(alpb_solvent),
     }
-    pyscf_validation_config = session.get("pyscf_config", default_pyscf_config())
     _, solvent_warnings = split_issues(
-        validate_mixed_level_solvation(validation_config, pyscf_validation_config)
+        validate_mixed_level_solvation(validation_config, profile)
     )
     validation_warnings.extend(solvent_warnings)
     if mode == "reactant_product" and do_path:
@@ -3752,7 +3835,11 @@ def render_job_submission(session: dict) -> None:
     if not errors and preset != "Figure refresh only":
         try:
             if mode == "reactant_product":
-                if source_mode == t('Upload new files'):
+                if use_files:
+                    if source_mode == t("Paste XYZ"):
+                        require_one_frame(reactant_file, "Reactant")
+                        if product_file is not None:
+                            require_one_frame(product_file, "Product")
                     reactant_atoms = read_structure_bytes_strict(
                         reactant_file.getvalue(), suffix=".xyz", label="Reactant XYZ"
                     )
@@ -3790,7 +3877,9 @@ def render_job_submission(session: dict) -> None:
                 errors.extend(scan_errors)
                 validation_warnings.extend(scan_warnings)
             elif mode == "single_input":
-                if source_mode == t('Upload new files'):
+                if from_ts and do_irc and not do_ts:
+                    require_one_frame(input_file if use_files else existing_input, "TS")
+                if use_files:
                     suffix = Path(input_file.name).suffix or ".xyz"
                     representative_atoms = read_structure_bytes_strict(
                         input_file.getvalue(), suffix=suffix, label="Input structure"
@@ -3895,19 +3984,24 @@ def render_job_submission(session: dict) -> None:
                 **cross_backend_overrides,
             }
 
+            if source_mode == t("Paste XYZ") and mode == "single_input":
+                job["config_overrides"]["INIT_RECALC_MODE_ON"] = True
+            if from_ts and do_irc and not do_ts:
+                job["config_overrides"]["IRC_FROM_TS"] = True
+            source_job = attach_parent(job, draft)
             job["config_overrides"].update(candidate_overrides)
             job["config_overrides"]["CALC_TYPE"] = candidate_method
             job_root = job_dir(session_id, job["job_id"])
             input_root = job_root / "inputs"
             output_dir = job_root / "run_output"
             pyscf_config_path = job_root / "pyscf_config.json"
-            pyscf_config_path.write_text(json.dumps(session.get("pyscf_config", default_pyscf_config()), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            pyscf_config_path.write_text(json.dumps(profile, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
             job["config_overrides"]["PYSCF_CONFIG_FILE"] = str(pyscf_config_path)
 
             reactant_path = product_path = input_path = result_path = None
             manifest_inputs: list[dict[str, str]] = []
             if mode == "reactant_product":
-                if source_mode == t('Upload new files'):
+                if use_files:
                     reactant_path = write_uploaded_file(reactant_file, input_root, reactant_file.name or "reactant.xyz")
                     manifest_inputs.append(manifest_input(
                         role="reactant",
@@ -3945,7 +4039,7 @@ def render_job_submission(session: dict) -> None:
                 if product_path:
                     job["inputs"].append(str(product_path))
             elif mode == "single_input":
-                if source_mode == t('Upload new files'):
+                if use_files:
                     input_path = write_uploaded_file(input_file, input_root, input_file.name or "input.traj")
                     original_input_name = input_file.name or "input.traj"
                 else:
@@ -3959,7 +4053,7 @@ def render_job_submission(session: dict) -> None:
                 ))
                 job["inputs"] = [str(input_path)]
             else:
-                if source_mode == t('Upload new files'):
+                if use_files:
                     input_path = write_uploaded_file(input_file, input_root, input_file.name or "input.traj")
                     result_path = write_uploaded_file(result_file, output_dir, result_name)
                     original_input_name = input_file.name or "input.traj"
@@ -3995,7 +4089,8 @@ def render_job_submission(session: dict) -> None:
             )
             manifest_path = write_job_manifest(
                 job,
-                submission_source="gui",
+                submission_source="followup" if draft else "gui",
+                source_job=source_job,
                 config_original_name=None,
                 config_stored_path=job_root / "submitted_config.json",
                 inputs=manifest_inputs,
@@ -4015,11 +4110,11 @@ def render_job_submission(session: dict) -> None:
     enqueue_jobs(staged_jobs)
     ensure_worker_running()
     st.success("Added to queue: " + ", ".join(f"{job['job_id']} ({method_display(job)})" for job in staged_jobs))
+    return staged_jobs
 
 
 def render_concat_submission(session: dict) -> None:
     session_id = session["session_id"]
-    owner_label = session.get("owner_label", "anonymous")
     existing_inputs = list_existing_inputs(session_id)
     concat_state_keys = concat_submit_state_keys(session_id)
     concat_reset_applied = bool(st.session_state.pop(submit_reset_pending_key(session_id, CONCAT_SUBMIT_SECTION), False))
@@ -4038,7 +4133,12 @@ def render_concat_submission(session: dict) -> None:
 
     st.markdown(t('#### Input source settings'))
     source_key = f"{session_id}_cat_source_mode"
-    source_options = [t('Upload files')]
+    source_options = [t('Upload files'), t("Paste XYZ")]
+    draft = st.session_state.get(f"{session_id}_followup")
+    if draft and draft["cat"]:
+        source_options.append(t("Follow-up"))
+    else:
+        draft = None
     if existing_inputs:
         source_options.append(t('Select existing session files'))
 
@@ -4047,19 +4147,27 @@ def render_concat_submission(session: dict) -> None:
         st.session_state[source_key] = source_options[0]
 
     if hasattr(st, "segmented_control"):
-        source_mode = st.segmented_control("input source", source_options, key=source_key)
+        source_mode = st.segmented_control("input source", source_options, key=source_key, on_change=guard_change, args=(session_id, source_key, st.session_state[source_key]))
     else:
-        source_mode = st.radio("input source", source_options, key=source_key, horizontal=True)
+        source_mode = st.radio("input source", source_options, key=source_key, horizontal=True, on_change=guard_change, args=(session_id, source_key, st.session_state[source_key]))
 
+    if source_mode != t("Follow-up"):
+        draft = None
     method, orbmol_version, alpb_solvent, tblite_enabled = render_method_live_controls(f"{session_id}_cat")
 
-    with st.form(f"new_concat_job_{session_id}", border=True):
+    with st.container(border=True):
         st.markdown("**1. Input files**")
 
         uploaded_files = None
         selected_existing = []
 
-        if source_mode == t('Upload files'):
+        if source_mode == t("Follow-up"):
+            draft, uploaded_files = show_snapshot(draft)
+        elif source_mode == t("Paste XYZ"):
+            st.caption(t("Include the atom count and a comment line (which may be empty)."))
+            item = xyz_input(f"{session_id}_cat", "input.xyz")
+            uploaded_files = [item] if item else []
+        elif source_mode == t('Upload files'):
             uploaded_files = st.file_uploader(t('Upload `.traj` or `.xyz` files'), type=["traj", "xyz"], accept_multiple_files=True, key=f"{session_id}_cat_upload")
         else:
             labels = [f"{path.relative_to(session_dir(session_id))} ({file_size_label(path)})" for path in existing_inputs]
@@ -4070,6 +4178,7 @@ def render_concat_submission(session: dict) -> None:
             else:
                 st.caption(t('This session does not have any existing `.traj` or `.xyz` files yet.'))
                 
+    with st.form(f"new_concat_job_{session_id}", border=True):
         st.markdown("**2. Batch processing steps (optional)**")
         step_cols = st.columns(3)
         do_opt_key = f"{session_id}_cat_do_opt"
@@ -4108,7 +4217,7 @@ def render_concat_submission(session: dict) -> None:
             result_key = f"{session_id}_cat_res"
             result_name = Path(st.text_input("result CSV name", key=result_key, **widget_default_kwargs(result_key, value="result.csv"))).name
         with output_cols[1]:
-            note = st.text_input("job note", value="", key=f"{session_id}_cat_note")
+            note = st.text_input("job note", key=f"{session_id}_cat_note")
         population_settings = render_population_output_settings(f"{session_id}_cat")
         tauri_prefix = f"{session_id}_cat"
         tauri_size = str(st.session_state.get(f"{tauri_prefix}_tauri_size", DEFAULT_TAURI_SIZE))
@@ -4201,6 +4310,31 @@ def render_concat_submission(session: dict) -> None:
     if not submitted:
         return
 
+    submit_concat(
+        session=session, method=method, orbmol_version=orbmol_version, tauri_size=tauri_size,
+        upet_size=upet_size, tauri_export_aux=tauri_export_aux, alpb_solvent=alpb_solvent, tblite_method=tblite_method,
+        tblite_accuracy=tblite_accuracy, charge=charge, mult=mult, temp=temp,
+        result_name=result_name, note=note, population_settings=population_settings, cross_backend_settings=cross_backend_settings,
+        module_settings=module_settings, save_fig_on=save_fig_on, do_vib=do_vib, do_refine=do_refine,
+        source_mode=source_mode, draft=draft, do_opt=do_opt, uploaded_files=uploaded_files,
+        selected_existing=selected_existing,
+    )
+
+
+def submit_concat(*,
+        session, method, orbmol_version, tauri_size,
+        upet_size, tauri_export_aux, alpb_solvent, tblite_method,
+        tblite_accuracy, charge, mult, temp,
+        result_name, note, population_settings, cross_backend_settings,
+        module_settings, save_fig_on, do_vib, do_refine,
+        source_mode, draft, do_opt, uploaded_files,
+        selected_existing,
+):
+    session_id = session["session_id"]
+    owner_label = session.get("owner_label", "anonymous")
+    cross_worker_mode = os.environ.get("MOLSCOUT_EXECUTION_MODE") == "container"
+    profile = (draft or {}).get("pyscf_config") or session.get("pyscf_config") or default_pyscf_config()
+    use_files = source_mode != t("Select existing session files")
     errors: list[str] = []
     try:
         population_overrides = population_config_overrides(population_settings)
@@ -4239,7 +4373,7 @@ def render_concat_submission(session: dict) -> None:
         errors.append(t('Specify fixed atoms as a comma-separated list of integers.'))
         fixed_atoms = []
     
-    if source_mode == t('Upload files'):
+    if use_files:
         if not uploaded_files:
             errors.append(t('Upload at least one file.'))
     else:
@@ -4254,9 +4388,8 @@ def render_concat_submission(session: dict) -> None:
         "SCAN_MF_ON": False,
         "ALPB_SOLVENT": str(alpb_solvent),
     }
-    pyscf_validation_config = session.get("pyscf_config", default_pyscf_config())
     _, solvent_warnings = split_issues(
-        validate_mixed_level_solvation(validation_config, pyscf_validation_config)
+        validate_mixed_level_solvation(validation_config, profile)
     )
     validation_warnings.extend(solvent_warnings)
 
@@ -4264,7 +4397,7 @@ def render_concat_submission(session: dict) -> None:
     if not errors:
         try:
             structure_sources = []
-            if source_mode == t('Upload files'):
+            if use_files:
                 for uploaded in uploaded_files or []:
                     suffix = Path(uploaded.name).suffix or ".xyz"
                     structure_sources.append((
@@ -4345,11 +4478,11 @@ def render_concat_submission(session: dict) -> None:
     input_root = job_root / "inputs"
     output_dir = job_root / "run_output"
     pyscf_config_path = job_root / "pyscf_config.json"
-    pyscf_config_path.write_text(json.dumps(session.get("pyscf_config", default_pyscf_config()), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    pyscf_config_path.write_text(json.dumps(profile, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
     cat_paths = []
     manifest_inputs: list[dict[str, str]] = []
-    if source_mode == t('Upload files'):
+    if use_files:
         for index, uf in enumerate(uploaded_files, start=1):
             saved_path = write_uploaded_file(uf, input_root, uf.name)
             cat_paths.append(saved_path)
@@ -4403,6 +4536,7 @@ def render_concat_submission(session: dict) -> None:
         **cross_backend_overrides,
     }
 
+    source_job = attach_parent(job, draft)
     stdout_log = job_root / "stdout.log"
     job["output_dir"] = str(output_dir)
     job["stdout_log"] = str(stdout_log)
@@ -4428,7 +4562,8 @@ def render_concat_submission(session: dict) -> None:
     job["command"] = command
     manifest_path = write_job_manifest(
         job,
-        submission_source="gui",
+        submission_source="followup" if draft else "gui",
+        source_job=source_job,
         config_original_name=None,
         config_stored_path=job_root / "submitted_config.json",
         inputs=manifest_inputs,
@@ -4442,6 +4577,7 @@ def render_concat_submission(session: dict) -> None:
         "Job `{job_id}` added to the queue.",
         job_id=job["job_id"],
     ))
+    return [job]
 
 
 def render_session_jobs(session: dict) -> None:
@@ -4470,7 +4606,7 @@ def render_session_jobs(session: dict) -> None:
     display_df = df[["job_id", "workflow", "status", "created_at", "notes"]].copy()
     display_df["workflow"] = [workflow_display(job) for job in jobs]
     display_df.insert(1, "method", [method_display(job) for job in jobs])
-    display_df["source"] = [job.get("source_job_id") or "-" for job in jobs]
+    display_df["source"] = [job.get("source_job_id") or job.get("parent_job_id") or "-" for job in jobs]
     st.caption("Workflow: I = Initial Path, T = TSopt, R = IRC, V = Vibration/Thermo, E = Energy Refinement; - = disabled")
     display_df["created_at"] = display_df["created_at"].map(format_app_time)
 

@@ -6,6 +6,7 @@ REFINE_INPUT_ON: bool = True
 USE_SELLA_IN_OPT: bool = False
 TSOPT_ON: bool = True
 IRC_ON: bool = True
+IRC_FROM_TS: bool = False  # Explicitly accept one optimized TS without TSOPT.
 PICK_OPTPOINTS_ON: bool = True
 OPT_OPTPOINTS_AGAIN_ON: bool = False
 VIB_ON: bool = True

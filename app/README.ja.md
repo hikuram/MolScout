@@ -1,5 +1,7 @@
 # MolScout Streamlit App
 
+> **Phase 4.1～4.3**　[IRC端点評価・XYZ貼り付け・Results / Chemiscopeからの追加計算](../docs/09_followup.ja.md)。本体と各Workerを同じコードに更新してください。
+
 [English](README.md)
 
 Current application version: **v0.4.7**

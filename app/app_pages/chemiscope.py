@@ -11,6 +11,7 @@ import pandas as pd
 import streamlit as st
 
 from app_ui.i18n import t
+from app_ui.followup_panel import render_followup
 
 from app_core.backend_settings import method_display, workflow_display
 from app_core.session_manager import get_job, get_session, session_dir
@@ -1020,7 +1021,10 @@ if len(loaded_trajectories) > 1 and unify_scan_targets:
 left, right = st.columns([1, 2])
 with left:
     st.markdown("#### Frame properties")
-    st.dataframe(frame_table, hide_index=True, height=420, width="stretch")
+    st.caption(t("Select a row to use this frame in Follow-up."))
+    frame_selection = st.dataframe(frame_table, hide_index=True, height=420, width="stretch",
+                                   selection_mode="single-row", on_select="rerun",
+                                   key=f"{session_id}_follow_frame_{selected_indices}_{selection_signature}_{max_frames}")
 with right:
     st.markdown("#### Quick plot")
     available_numeric = numeric_columns(frame_table)
@@ -1249,3 +1253,25 @@ if traj_downloads:
         except Exception as error:
             st.error(f"Failed to convert {item['rel_path']} to extxyz.")
             st.exception(error)
+
+# The passive viewer deliberately keeps playback local. The frame table has
+# deterministic source indices, even when several trajectories are combined.
+chosen = initial_trajectory
+local_index = None
+if frame_selection.selection.rows:
+    selected_row = frame_selection.selection.rows[0]
+    chosen = next(item for item in loaded_trajectories
+                  if item["start_index"] <= selected_row < item["start_index"] + item["frames"])
+    local_index = selected_row - chosen["start_index"]
+parent = jobs_by_id[chosen["job_id"]]
+output = Path(parent["output_dir"]).resolve()
+preferred = []
+for series in [chosen, *loaded_trajectories]:
+    path = Path(series["path"]).resolve()
+    if path.is_relative_to(output):
+        preferred.append(path.relative_to(output).as_posix())
+if not Path(chosen["path"]).resolve().is_relative_to(output):
+    if local_index is not None:
+        st.info(t("Select a run output for Follow-up."))
+    local_index = None
+render_followup(session, parent, preferred=preferred, frame=local_index)

@@ -100,6 +100,10 @@ def artifact_role_for(path: Path, *, job_root: Path | None = None, result_name: 
         return "primary_result"
     if name == "init_path.traj":
         return "initial_path"
+    if name == "irc_summary.json":
+        return "irc_summary"
+    if name.endswith(("_forward.xyz", "_reverse.xyz")):
+        return "irc_endpoint"
     if name == "irc.traj":
         return "irc_trajectory"
     if name == "optpoints.traj":

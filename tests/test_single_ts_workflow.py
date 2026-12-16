@@ -98,7 +98,7 @@ def core(monkeypatch, tmp_path):
         write(os.path.splitext(name)[0] + "_tsopt.xyz", result)
         return result
 
-    def irc(name):
+    def irc(name, record):
         calls.append(("irc", name, read(name).coordinate))
         return [3.0, 4.0]
 
@@ -117,7 +117,7 @@ def core(monkeypatch, tmp_path):
               traj_to_xyz=write_as_xyz(write),
               write_line=lambda name, text: open_append(name, text),
               extract_peaks_from_traj=peaks, write_energies=energies,
-              tsopt_img=tsopt, irc_img=irc, vib_img=vib,
+              tsopt_img=tsopt, irc_img=irc, write_summary=lambda *args: None, vib_img=vib,
               refine_energy_img=refine, log_thermochemistry_context=lambda: None,
               opt_img=lambda name: (_ for _ in ()).throw(AssertionError("unexpected re-optimization")))
     load_functions(ns, "core/molscout.py", {
@@ -398,3 +398,16 @@ def test_cat_gui_and_json_flags():
     for name in ("render_concat_submission", "render_concat_workflow_preview_dialog"):
         assert "Extract optimized points (optpoints)" not in ast.unparse(by_name[name])
         assert "Pick and re-optimize optpoints" not in ast.unparse(by_name[name])
+
+
+def test_direct_irc_requires_explicit_opt_in(core):
+    prepare(core, [2])
+    g = core["g"]
+    g.TSOPT_ON, g.IRC_FROM_TS, g.IRC_ON = False, True, True
+    core["process_local_maxima"]()
+    assert core["calls"] == [
+        ("irc", "lmax_0.xyz", 2), ("vib", "lmax_0.xyz", 2, True), ("refine", "lmax_0.xyz", 2)]
+    prepare(core, [1, 2, 3])
+    with pytest.raises(ValueError, match="exactly one"):
+        core["process_local_maxima"]()
+    assert not core["calls"]

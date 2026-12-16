@@ -28,7 +28,7 @@ def trajectory_choices(parent):
 
 
 def stage_additional_job(parent, artifact, model, *, refinement=False, forces=False,
-                         auxiliary=False, automatic=False):
+                         auxiliary=False, automatic=False, inherit_profile=False):
     if parent.get('status') != 'completed':
         raise ValueError('Additional calculation requires a completed source job.')
     sid = parent['session_id']
@@ -81,7 +81,8 @@ def stage_additional_job(parent, artifact, model, *, refinement=False, forces=Fa
             shutil.copy2(records, input_dir / 'targets.json')
             cfg['EVALUATION_EXACT_TARGETS'] = artifact == 'refinement_targets/targets.traj'
         profile_path = root / 'pyscf_config.json'
-        profile = session.get('pyscf_config') or default_pyscf_config()
+        profile = read_json(source_root.parent / 'pyscf_config.json') if inherit_profile else None
+        profile = profile or session.get('pyscf_config') or default_pyscf_config()
         atomic_json(profile_path, profile)
         cfg['PYSCF_CONFIG_FILE'] = str(profile_path)
         job.update(name=workflow, workflow=workflow, owner_label=parent.get('owner_label', ''),
