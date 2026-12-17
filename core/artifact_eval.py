@@ -9,6 +9,7 @@ import numpy as np
 import pandas as pd
 from ase import Atoms
 from ase.io import read, write
+from ase.io.trajectory import Trajectory
 from ase.calculators.singlepoint import SinglePointCalculator
 
 import default_config as g
@@ -32,7 +33,9 @@ def record_target(xyz, csv_path, row, correction, energy_ll):
     index_path = path / 'targets.json'
     records = json.loads(index_path.read_text()) if index_path.exists() else []
     frame = len(records)
-    write(path / 'targets.traj', atoms, append=bool(records))
+    # Generic append can leave the ULM frame index at one entry (ASE 3.29).
+    with Trajectory(str(path / 'targets.traj'), 'a' if records else 'w') as traj:
+        traj.write(atoms)
     records.append({'frame': frame, 'geometry_sha256': geometry_digest(atoms),
                     'csv': Path(csv_path).as_posix(), 'row': int(row),
                     'thermal_corr_G_kcal_mol': float(correction) if correction is not None and np.isfinite(correction) else None,
@@ -163,7 +166,8 @@ def evaluate(source, out, method, *, forces=False, auxiliary=False, thermal_reco
                 row.update(thermal_method=rec['method'], thermal_temperature_K=rec['temperature_K'])
         atoms.info.update(source_frame=i, geometry_sha256=row['geometry_sha256'])
         atoms.calc = SinglePointCalculator(atoms, energy=energy, **({'forces': f} if f is not None else {}))
-        write(target, atoms, append=i > 0)
+        with Trajectory(str(target), 'a' if i else 'w') as traj:
+            traj.write(atoms)
         if auxiliary and method == 'so3lr-tauri':
             aux_atoms.info.update(source_trajectory=source_artifact, source_frame=i,
                                   geometry_sha256=row['geometry_sha256'], tauri_energy_eV=energy)

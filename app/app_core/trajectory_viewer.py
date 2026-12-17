@@ -334,7 +334,8 @@ def build_frame_table(structures: list[Any]) -> pd.DataFrame:
         for key, value in atoms.info.items():
             if key.startswith("tauri_") and isinstance(value, (str, int, float, np.number)):
                 row[key] = value
-            elif key in {"source_trajectory", "source_frame", "geometry_sha256"}:
+            elif key in {"source_trajectory", "source_frame", "geometry_sha256", "irc_block", "irc_point",
+                         "original_frame", "original_file", "source_job_id", "segment"}:
                 row[key] = value
         rows.append(row)
 
@@ -413,7 +414,7 @@ def build_chemiscope_dataset(
         # Treat a column as numeric only when every original value is present
         # and every converted value is finite. This prevents strings such as
         # job IDs from being accidentally coerced into a partial number array.
-        if original_non_null and np.isfinite(numeric_values).all():
+        if column != "series_label" and original_non_null and np.isfinite(numeric_values).all():
             values: list[Any]
             if pd.api.types.is_integer_dtype(series.dtype):
                 values = numeric.astype(int).tolist()
@@ -512,19 +513,15 @@ def build_chemiscope_dataset(
         (candidate for candidate in y_candidates if candidate in numeric_properties),
         "step",
     )
-    color_prop = y_prop if y_prop in numeric_properties else "source"
+    color_prop = y_prop if y_prop in numeric_properties else (
+        "series_label" if "series_label" in text_properties else "source")
 
-    source_count = (
-        frame_table["source"].astype(str).nunique()
-        if "source" in frame_table.columns and "source" in text_properties
-        else 0
-    )
     job_count = (
         frame_table["job"].astype(str).nunique()
         if "job" in frame_table.columns and "job" in text_properties
         else 0
     )
-    if source_count > 1 and "series_label" in text_properties:
+    if "series_label" in text_properties:
         symbol_prop = "series_label"
     elif job_count > 1:
         symbol_prop = "job"
@@ -569,3 +566,34 @@ def viewer_key(path_text: str, n_frames: int, mode: str, mtime_ns: int) -> str:
         f"{path_text}:{n_frames}:{mode}:{mtime_ns}".encode("utf-8")
     ).hexdigest()
     return f"chemiscope_viewer_{digest[:12]}"
+
+
+def legend_labels(labels, mode="Short", width=14):
+    """Bound display columns, keeping the full source ID outside the legend."""
+    from unicodedata import combining, east_asian_width
+
+    def shorten(text, limit):
+        if mode == "Full":
+            return text
+        cols = [0 if combining(c) else 2 if east_asian_width(c) in ("W", "F") else 1 for c in text]
+        if sum(cols) <= limit:
+            return text
+        used = 0
+        for i, size in enumerate(cols):
+            used += size
+            if used > limit-1:
+                return text[:i].rstrip() + "…"
+
+    result = {}
+    used = set()
+    for i, (source, raw) in enumerate(labels.items(), 1):
+        base = " ".join(raw.split()) or f"S{i}"
+        label = f"S{i}" if mode == "Numbered" else shorten(base, width)
+        n = 2
+        while label in used:
+            suffix = f"·{n}"
+            label = shorten(base, width-len(suffix)) + suffix
+            n += 1
+        used.add(label)
+        result[source] = label
+    return result

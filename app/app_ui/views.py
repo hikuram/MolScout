@@ -22,7 +22,9 @@ import streamlit as st
 
 from app_ui.i18n import t, tf
 from app_ui.log_viewer import render_log_viewer
-from app_ui.submit_inputs import guard_change, request_reset, require_one_frame, show_snapshot, xyz_input
+from app_ui.chain_controls import chain_controls, preview_chain
+from app_core.irc_jobs import prepare_chain
+from app_ui.submit_inputs import queue_button, memory_file, guard_change, request_reset, require_one_frame, show_snapshot, xyz_input
 from app_core.followup import attach_parent
 
 from app_core.archive_manager import (
@@ -3584,7 +3586,7 @@ def render_job_submission(session: dict) -> None:
             reset_defaults_pressed = st.form_submit_button(t('Reset'), icon=":material/restart_alt:")
             save_defaults_pressed = st.form_submit_button(t('Set as session default'), icon=":material/save:")
             preview_pressed = st.form_submit_button(t('Preview workflow structure'), icon=":material/account_tree:")
-            submitted = st.form_submit_button(t('Add job to queue'), type="primary", icon=":material/queue:")
+            submitted = queue_button(st.form_submit_button, t('Add job to queue'), session_id + '_path', type="primary", icon=":material/queue:")
 
     if reset_defaults_pressed:
         request_reset(session_id, submit_reset_pending_key(session_id, PATH_SUBMIT_SECTION),
@@ -4178,13 +4180,19 @@ def render_concat_submission(session: dict) -> None:
             else:
                 st.caption(t('This session does not have any existing `.traj` or `.xyz` files yet.'))
                 
+    items = selected_existing or uploaded_files or []
+    chain_settings = chain_controls(session_id, items, draft)
+    if chain_settings:
+        if draft and len(draft.get("irc_files", [])) == len(items):
+            items = uploaded_files = [memory_file(*item) for item in draft["irc_files"]]
+        st.session_state[f"{session_id}_cat_do_opt"] = False
     with st.form(f"new_concat_job_{session_id}", border=True):
         st.markdown("**2. Batch processing steps (optional)**")
         step_cols = st.columns(3)
         do_opt_key = f"{session_id}_cat_do_opt"
         do_vib_key = f"{session_id}_cat_do_vib"
         do_refine_key = f"{session_id}_cat_do_refine"
-        do_opt = step_cols[0].checkbox("structure optimization", key=do_opt_key, **widget_default_kwargs(do_opt_key, value=False))
+        do_opt = step_cols[0].checkbox("structure optimization", disabled=bool(chain_settings), key=do_opt_key, **widget_default_kwargs(do_opt_key, value=False))
         do_vib = step_cols[1].checkbox("Vib & Thermo", key=do_vib_key, **widget_default_kwargs(do_vib_key, value=False))
         do_refine = step_cols[2].checkbox("Energy Refine", key=do_refine_key, **widget_default_kwargs(do_refine_key, value=False))
         
@@ -4248,7 +4256,8 @@ def render_concat_submission(session: dict) -> None:
             reset_defaults_pressed = st.form_submit_button(t('Reset'), icon=":material/restart_alt:")
             save_defaults_pressed = st.form_submit_button(t('Set as session default'), icon=":material/save:")
             preview_pressed = st.form_submit_button(t('Preview workflow structure'), icon=":material/account_tree:")
-            submitted = st.form_submit_button(t('Add job to queue'), type="primary", icon=":material/queue:")
+            check_chain = chain_settings and st.form_submit_button(t("Preview IRC junctions"))
+            submitted = queue_button(st.form_submit_button, t('Add job to queue'), session_id + '_cat', type="primary", icon=":material/queue:")
 
     if reset_defaults_pressed:
         st.session_state[submit_reset_pending_key(session_id, CONCAT_SUBMIT_SECTION)] = True
@@ -4295,6 +4304,10 @@ def render_concat_submission(session: dict) -> None:
         st.success(t('Saved these settings as the session defaults.'))
         st.rerun()
 
+    if check_chain:
+        preview_chain(items, draft, chain_settings, charge, mult)
+        return
+
     if preview_pressed:
         render_concat_workflow_preview_dialog(
             source_mode=source_mode,
@@ -4317,7 +4330,7 @@ def render_concat_submission(session: dict) -> None:
         result_name=result_name, note=note, population_settings=population_settings, cross_backend_settings=cross_backend_settings,
         module_settings=module_settings, save_fig_on=save_fig_on, do_vib=do_vib, do_refine=do_refine,
         source_mode=source_mode, draft=draft, do_opt=do_opt, uploaded_files=uploaded_files,
-        selected_existing=selected_existing,
+        selected_existing=selected_existing, chain_settings=chain_settings,
     )
 
 
@@ -4328,7 +4341,7 @@ def submit_concat(*,
         result_name, note, population_settings, cross_backend_settings,
         module_settings, save_fig_on, do_vib, do_refine,
         source_mode, draft, do_opt, uploaded_files,
-        selected_existing,
+        selected_existing, chain_settings=None,
 ):
     session_id = session["session_id"]
     owner_label = session.get("owner_label", "anonymous")
@@ -4392,6 +4405,19 @@ def submit_concat(*,
         validate_mixed_level_solvation(validation_config, profile)
     )
     validation_warnings.extend(solvent_warnings)
+
+    chain_options = None
+    if chain_settings and result_name in {"stationary_points.csv", "stationary_points_refined.csv", "concat_mapping.csv"}:
+        errors.append(f"{result_name} is an IRC output. Choose another result CSV name.")
+    if chain_settings and not errors:
+        try:
+            if do_opt:
+                raise ValueError("Disable optimization for IRC trajectories.")
+            chain_options, plan = prepare_chain(uploaded_files if use_files else selected_existing,
+                                                draft, chain_settings, charge, mult)
+            validation_warnings.extend(plan["warnings"])
+        except Exception as exc:
+            errors.append(str(exc))
 
     representative_atoms = None
     if not errors:
@@ -4481,10 +4507,15 @@ def submit_concat(*,
     pyscf_config_path.write_text(json.dumps(profile, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
     cat_paths = []
+    items = uploaded_files if use_files else selected_existing
+    names = [safe_name(item.name) for item in items]
+    # IRC jobs commonly have the same basename. Never overwrite a prior input.
+    if chain_options or len(set(names)) < len(names):
+        names = [f"{i:03d}_{item.name}" for i, item in enumerate(items, 1)]
     manifest_inputs: list[dict[str, str]] = []
     if use_files:
         for index, uf in enumerate(uploaded_files, start=1):
-            saved_path = write_uploaded_file(uf, input_root, uf.name)
+            saved_path = write_uploaded_file(uf, input_root, names[index-1])
             cat_paths.append(saved_path)
             manifest_inputs.append(manifest_input(
                 role=f"input_{index:03d}",
@@ -4494,7 +4525,7 @@ def submit_concat(*,
             ))
     else:
         for index, ef in enumerate(selected_existing, start=1):
-            saved_path = copy_source_file(ef, input_root, ef.name)
+            saved_path = copy_source_file(ef, input_root, names[index-1])
             cat_paths.append(saved_path)
             manifest_inputs.append(manifest_input(
                 role=f"input_{index:03d}",
@@ -4537,6 +4568,8 @@ def submit_concat(*,
     }
 
     source_job = attach_parent(job, draft)
+    if chain_options:
+        job["config_overrides"].update(IRC_CHAIN=chain_options, INIT_RECALC_MODE_ON=True)
     stdout_log = job_root / "stdout.log"
     job["output_dir"] = str(output_dir)
     job["stdout_log"] = str(stdout_log)
@@ -4821,7 +4854,8 @@ def render_artifact_evaluation(job: dict) -> None:
                        "DFT uses the current session profile; thermal corrections are reused only for exact matching structures.")
             if refine:
                 st.caption("Select refinement_targets/targets.traj to reuse the original vibrational structures and their corrections.")
-            submit = st.form_submit_button("Add evaluation job to queue")
+            submit = queue_button(st.form_submit_button, "Add evaluation job to queue",
+                                  prefix + ("_er" if refine else "_spc"))
         if submit:
             try:
                 admission = storage_admission_status()

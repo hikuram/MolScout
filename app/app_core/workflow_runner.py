@@ -125,12 +125,14 @@ def run_workflow(args):
         out.mkdir(parents=True, exist_ok=True)
         os.chdir(out)
         save_config(config_to_dict(g), out / 'resolved_config.json')
-        evaluate(args.input, out, args.method, forces=bool(getattr(g, 'EVALUATION_FORCES', False)),
-                 auxiliary=bool(getattr(g, 'EVALUATION_AUX', False)),
-                 thermal_records=Path(args.input).parent / 'targets.json',
-                 source_job_id=getattr(g, 'SOURCE_JOB_ID', ''), source_artifact=getattr(g, 'SOURCE_ARTIFACT', ''),
-                 result_name=args.result, refinement=args.workflow == 'Energy Refinement',
-                 exact_target_series=bool(getattr(g, 'EVALUATION_EXACT_TARGETS', False)))
+        from run_metrics import measure
+        with measure(out, args.method, "evaluation"):
+            evaluate(args.input, out, args.method, forces=bool(getattr(g, 'EVALUATION_FORCES', False)),
+                     auxiliary=bool(getattr(g, 'EVALUATION_AUX', False)),
+                     thermal_records=Path(args.input).parent / 'targets.json',
+                     source_job_id=getattr(g, 'SOURCE_JOB_ID', ''), source_artifact=getattr(g, 'SOURCE_ARTIFACT', ''),
+                     result_name=args.result, refinement=args.workflow == 'Energy Refinement',
+                     exact_target_series=bool(getattr(g, 'EVALUATION_EXACT_TARGETS', False)))
         return
     sys.argv = build_script_argv(args)
     runpy.run_path(str(CORE_DIR / "molscout.py"), run_name="__main__")

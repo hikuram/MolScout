@@ -32,6 +32,7 @@ from traj_utils import extract_peaks_from_traj, traj_to_xyz, write_energies, \
     split_traj_to_xyz, generate_path_concat, normalize_single_input_to_traj
 from utils import log, read
 from irc_summary import write_summary
+from run_metrics import measure, stage
 from config_manager import apply_config, apply_config_file, config_to_dict, save_config
 from input_validation import (
     error as validation_error,
@@ -441,7 +442,8 @@ def process_local_maxima():
                 try:
                     irc_result = irc_img(target_xyz, record)
                     for path in record["trajectories"].values():
-                        write_energies(path["file"])
+                        with stage("IRC setup and output"):
+                            write_energies(path["file"])
                 except Exception as e:
                     record["error"] = str(e)
                     log("Warn", f"IRC failed for {base_name}: {e}")
@@ -475,7 +477,8 @@ def process_local_maxima():
             "OPT_OPTPOINTS_AGAIN_ON is not applied to this structure.")
         vib_files, opt_indices = make_optpoints_traj(peak_files, direct_ts_file=direct_ts_file)
         optpoints_csv = "optpoints/result_optpoints.csv"
-        write_energies("optpoints/optpoints.traj", csv_name=optpoints_csv,
+        with stage("optpoints energy"):
+            write_energies("optpoints/optpoints.traj", csv_name=optpoints_csv,
                        previous_image=opt_indices, energy_recalc=True)
         df_new = pd.read_csv(optpoints_csv)
         g.ORIG_R_CSV = g.R_CSV
@@ -490,7 +493,8 @@ def process_local_maxima():
             g.ORIG_R_CSV = g.R_CSV
             vib_files, opt_indices = make_optpoints_traj(peak_files)
             optpoints_csv = "optpoints/result_optpoints.csv"
-            write_energies("optpoints/optpoints.traj", csv_name=optpoints_csv, previous_image=opt_indices, energy_recalc=True)
+            with stage("optpoints energy"):
+                write_energies("optpoints/optpoints.traj", csv_name=optpoints_csv, previous_image=opt_indices, energy_recalc=True)
             df_new = pd.read_csv(optpoints_csv)
             g.R_CSV = optpoints_csv
 
@@ -580,6 +584,7 @@ def process_local_maxima():
 
 
 # Run MEP optimization with FB-ENM/DMF
+@stage("DMF")
 def mepopt_dmf(reactant_atoms: Atoms, product_atoms: Atoms) -> None:
     # PyDMF currently does not support ASE constraints. Work on unconstrained
     # copies so endpoint optimization can still use constraints while the DMF
@@ -663,6 +668,7 @@ def mepopt_dmf(reactant_atoms: Atoms, product_atoms: Atoms) -> None:
 
 
 # Run Nudged Elastic Band (NEB)
+@stage("NEB")
 def generate_path_neb(reactant_atoms: Atoms, product_atoms: Atoms) -> None:
     images = [reactant_atoms]
     for i in range(g.NEB_IMAGES - 2):
@@ -794,6 +800,7 @@ def _write_mfscan_trace(rows: list[dict]) -> None:
     log("I/O", f"Wrote {trace_name} (MF-SCAN execution trace, {len(rows)} rows)")
 
 
+@stage("SCAN")
 def generate_path_scan(reactant_atoms: Atoms) -> None:
     images = []
     current_atoms = reactant_atoms.copy()
@@ -1046,6 +1053,7 @@ def write_line(txtfile_name, txt):
 
 
 # Run optimization with ASE
+@stage("optimization")
 def opt_img(xyz_name: str) -> Atoms:
     img = read(xyz_name)
     img_name = os.path.splitext(xyz_name)[0]
@@ -1070,6 +1078,7 @@ def opt_img(xyz_name: str) -> Atoms:
 
 
 # Run optimization with Sella
+@stage("optimization")
 def opt_sella_img(xyz_name: str) -> Atoms:
     img = read(xyz_name)
     img_name = os.path.splitext(xyz_name)[0]
@@ -1098,6 +1107,7 @@ def opt_sella_img(xyz_name: str) -> Atoms:
 
 
 # Run TS optimization with Sella
+@stage("TS optimization")
 def tsopt_img(xyz_name: str) -> Atoms:
     img = read(xyz_name)
     img_name = os.path.splitext(xyz_name)[0]
@@ -1143,6 +1153,7 @@ def tsopt_img(xyz_name: str) -> Atoms:
 
 
 # Run IRC with Sella
+@stage("IRC setup and output")
 def irc_img(xyz_name: str, record: dict) -> List[float]:
     img = read(xyz_name)
     img_name = os.path.splitext(xyz_name)[0]
@@ -1162,7 +1173,8 @@ def irc_img(xyz_name: str, record: dict) -> List[float]:
     )
     ts_positions = img.positions.copy()
     for direction in ("forward", "reverse"):
-        converged = bool(opt.run(fmax=1e-2, steps=1000, direction=direction))
+        with stage("IRC " + direction):
+            converged = bool(opt.run(fmax=1e-2, steps=1000, direction=direction))
         xyz = f"{img_name}_{direction}.xyz"
         img.info.update(irc_direction=direction, irc_steps=opt.accepted_steps, irc_converged=converged)
         write(xyz, img)
@@ -1210,6 +1222,7 @@ def irc_img(xyz_name: str, record: dict) -> List[float]:
     return [deltaE_irc0, deltaE_irc1]
 
 
+@stage("refinement")
 def refine_energy_img(xyz_name, refine_type="pyscf_high"):
     img = read(xyz_name)
     img_name = os.path.splitext(xyz_name)[0]
@@ -1489,6 +1502,7 @@ def classify_vibration_modes(raw_vib_energies, is_ts, img_name):
 
 
 # Run vibrations and thermodynamics
+@stage("vibrations")
 def vib_img(xyz_name, is_ts=None):
     img = read(xyz_name)
     img_name = os.path.splitext(xyz_name)[0]
@@ -1620,6 +1634,7 @@ def vib_img(xyz_name, is_ts=None):
         finally:
             img.calc = None
 
+@stage("optpoints")
 def make_optpoints_traj(peak_files: List[str], out_traj: str = "optpoints/optpoints.traj",
                         *, direct_ts_file: str | None = None) -> tuple[List[str], List[int]]:
     """Build representative structures for downstream VIB/refinement.
@@ -1706,6 +1721,7 @@ def make_optpoints_traj(peak_files: List[str], out_traj: str = "optpoints/optpoi
     
 
 # Finishing steps
+@stage("finalize")
 def finalize_run():
     log("System", "Finalizing run and updating CSV files ...")
     csv_targets = []
@@ -1752,7 +1768,7 @@ def finalize_run():
                 log("Warn", f"An error occurred while writing {csv_file}: {e}")
 
         # plot
-        if g.SAVE_FIG_ON:
+        if g.SAVE_FIG_ON and not (getattr(g, "IRC_CHAIN", None) and g.INIT_PATH_SEARCH_ON and g.INIT_PATH_METHOD == "CAT"):
             figname = f"fig_{os.path.splitext(os.path.basename(csv_file))[0]}.png"
             instant_plot(df, peak_idx, figname)
             log("I/O", f"Saved plot to {figname}")
@@ -1958,7 +1974,7 @@ def write_cat_initial_energies(traj_name, csv_name):
         log("Warn", f"{csv_name} still contains missing CAT initial energies after recalculation.")
 
 
-if __name__ == '__main__':
+def main():
     parser = argparse.ArgumentParser(description='Run full IRC jobs starting with reactant.xyz and product.xyz')
     parser.add_argument("-d", "--directory", type=str, required=True, help="path to the destination folder")
     parser.add_argument("--config", type=str, default=None, help="JSON configuration file applied before CLI overrides")
@@ -1991,11 +2007,14 @@ if __name__ == '__main__':
             if not args.catfiles:
                 sys.exit("abort: -cat is required when INIT_PATH_METHOD is CAT")
             g.CONCAT_FILES = []
-            for fpath in args.catfiles:
+            names = [os.path.basename(path) for path in args.catfiles]
+            if len(names) != len(set(names)):
+                names = [f"{i:03d}_{name}" for i, name in enumerate(names, 1)]
+            for fpath, name in zip(args.catfiles, names):
                 if not os.path.exists(fpath):
                     sys.exit(f"abort: input file '{fpath}' does not exist")
-                shutil.copy(fpath, args.directory)
-                g.CONCAT_FILES.append(os.path.basename(fpath))
+                shutil.copy(fpath, os.path.join(args.directory, name))
+                g.CONCAT_FILES.append(name)
             log("I/O", f"Copied files for concatenation to {args.directory}")
         
         # Standard path search copy routing
@@ -2060,6 +2079,12 @@ if __name__ == '__main__':
     if not refine_input_applicable:
         g.REFINE_INPUT_ON = False
     if g.INIT_PATH_SEARCH_ON and initial_path_method == "CAT":
+        if getattr(g, "IRC_CHAIN", None):
+            if g.REFINE_INPUT_ON:
+                raise ValueError("Disable structure optimization for IRC trajectories.")
+            if os.path.basename(g.R_CSV) in {"stationary_points.csv", "stationary_points_refined.csv", "concat_mapping.csv"}:
+                raise ValueError("Select a result CSV name distinct from IRC outputs.")
+            g.INIT_RECALC_MODE_ON = True
         if g.PICK_OPTPOINTS_ON or g.OPT_OPTPOINTS_AGAIN_ON or g.TSOPT_ON or g.IRC_ON:
             log("Info", "CAT: disabling inapplicable optpoints, TSopt and IRC settings.")
         g.PICK_OPTPOINTS_ON = False
@@ -2085,6 +2110,17 @@ if __name__ == '__main__':
             log("Config", f"{key} = {val}")
     log("System", "---------------------------------")
 
+    with measure(".", g.CALC_TYPE):
+        run_calculations()
+    t_total = timepfc() - t_total_start
+    txt = f"* Total_Time            | {t_total:>12.2f} s  *\n"
+    write_line(g.TIME_LOG_NAME, txt)
+    log("Time", f"* Total_Time | {t_total:>12.2f} s *")
+    log("System", f"Finished at {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+
+
+
+def run_calculations():
     # Canonicalize non-path single-input workflows once at the Core boundary.
     # Validation above intentionally runs against the original user-supplied file;
     # downstream routines can continue to rely on ASE ULM trajectory semantics.
@@ -2100,23 +2136,40 @@ if __name__ == '__main__':
         # Branch for Batch Processing Route (CAT mode)
         if getattr(g, 'INIT_PATH_METHOD', '') == 'CAT':
             concat_files = getattr(g, 'CONCAT_FILES', [])
-            generate_path_concat(concat_files, output_traj="init_path.traj")
+            chain = getattr(g, "IRC_CHAIN", None)
+            if chain:
+                from irc_chain import write_chain, report_chain, report_refined
+                with stage("IRC stitching"):
+                    plan = write_chain([read(path, index=":") for path in concat_files],
+                                       chain, g.CHARGE, g.MULT)
+            else:
+                generate_path_concat(concat_files, output_traj="init_path.traj")
             g.I_TRAJ = "init_path.traj"
-            write_cat_initial_energies(g.I_TRAJ, g.R_CSV)
+            with stage("CAT energy"):
+                write_cat_initial_energies(g.I_TRAJ, g.R_CSV)
             process_batch_frames()
+            if chain:
+                with stage("IRC diagrams"):
+                    table = pd.read_csv(g.R_CSV)
+                    report_chain(plan, table, g.CALC_TYPE, g.SAVE_FIG_ON)
+                    if g.REFINE_ENERGY_ON:
+                        report_refined(plan, table, g.REFINE_CALC_TYPE, g.SAVE_FIG_ON)
         # Standard Route (Path Generation -> Peak Extraction -> TS/IRC)
         else:
             run_initial_path_search()
             g.I_TRAJ = "init_path.traj" # ignores args.input, unified output
-            write_energies(g.I_TRAJ, g.R_CSV)
+            with stage("input energy"):
+                write_energies(g.I_TRAJ, g.R_CSV)
             process_local_maxima()
             
     elif not getattr(g, 'PRESERVE_CSV_ON', False):
         if getattr(g, 'INIT_RECALC_MODE_ON', False) or g.CALC_TYPE in {"so3lr-tauri", "upet-omol"}:
             #Ignore the file's energy, strictly recalculate
-            write_energies(g.I_TRAJ, g.R_CSV, energy_recalc=True)
+            with stage("input energy"):
+                write_energies(g.I_TRAJ, g.R_CSV, energy_recalc=True)
         else:
-            write_energies(g.I_TRAJ, g.R_CSV)
+            with stage("input energy"):
+                write_energies(g.I_TRAJ, g.R_CSV)
         process_local_maxima()
     
     # Finish the Primary workflow before any optional secondary MLIP is loaded.
@@ -2124,19 +2177,20 @@ if __name__ == '__main__':
     if g.CALC_TYPE == "so3lr-tauri" and getattr(g, "TAURI_EXPORT_AUX", True) and not g.PRESERVE_CSV_ON:
         try:
             from tauri_aux import export_tauri_aux
-            export_tauri_aux()
+            with stage("Tauri observables"):
+                export_tauri_aux()
         except Exception as exc:
             log("Warn", f"Tauri auxiliary export failed: {type(exc).__name__}: {exc}")
     if getattr(g, "CROSS_BACKEND_MODELS", []):
         try:
             from cross_backend import compare_primary_with_pet
 
-            compare_primary_with_pet(g)
+            with stage("cross-backend"):
+                compare_primary_with_pet(g)
         except Exception as exc:
             # A secondary evaluator must never overturn the Primary result.
             log("Warn", f"Optional PET-OMol Delta E comparison skipped: {type(exc).__name__}: {exc}")
-    t_total = timepfc() - t_total_start
-    txt = f"* Total_Time            | {t_total:>12.2f} s  *\n"
-    write_line(g.TIME_LOG_NAME, txt)
-    log("Time", f"* Total_Time | {t_total:>12.2f} s *")
-    log("System", f"Finished at {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+
+
+if __name__ == '__main__':
+    main()

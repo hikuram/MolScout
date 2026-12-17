@@ -1,5 +1,7 @@
 # MolScout
 
+> **Phases 4.4, 4.5 and 5.1** · [IRC stitching and performance guide (Japanese)](docs/10_irc_performance.ja.md). Preview IRC junctions in CAT, preserve TS frames during thinning, export multistep energy diagrams and inspect uncached force counts and stage timings in Results. Chemiscope supports short and numbered legends.
+
 > **Phase 4.1–4.3** · [Follow-up guide (Japanese)](docs/09_followup.ja.md). Paste XYZ into Submit, inspect IRC endpoint RMSDs in Results, or use Follow-up in Results and Chemiscope to queue a calculation or edit inherited settings in Submit. Select a row in Frame properties to reuse a specific frame. Rebuild the app and worker images together.
 
 > **Experimental Phase 3.4-3.5:** [Artifact evaluation and same-job DFT refinement](docs/08_worker_phase3_4_5.ja.md). Update the application, dispatcher and worker images together.

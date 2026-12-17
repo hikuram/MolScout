@@ -56,10 +56,11 @@ def make_tauri_calculator(atoms, *, auxiliary=False):
         raise ValueError('TAURI_LR_CUTOFF must be finite and positive')
     if np.any(atoms.pbc):
         raise ValueError('MolScout Tauri worker currently supports isolated molecules only')
-    return So3lrCalculator(model=model_name(), lr_cutoff=cutoff,
+    from run_metrics import instrument
+    return instrument(So3lrCalculator(model=model_name(), lr_cutoff=cutoff,
                            calculate_stress=False, precision='float64',
                            has_aux=auxiliary,
-                           observables=list(ATOMIC_OBSERVABLES) + ['dipole_vec'] if auxiliary else None)
+                           observables=list(ATOMIC_OBSERVABLES) + ['dipole_vec'] if auxiliary else None))
 
 
 def geometry_digest(atoms):

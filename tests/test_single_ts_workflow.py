@@ -110,7 +110,9 @@ def core(monkeypatch, tmp_path):
         calls.append(("refine", name, read(name).coordinate))
         return [-1.0, -23.0605]
 
-    ns = dict(os=os, pd=pd, np=np, List=List, Atoms=Frame, g=cfg,
+    monkeypatch.syspath_prepend(str(ROOT / "core"))
+    from run_metrics import stage
+    ns = dict(os=os, pd=pd, np=np, List=List, Atoms=Frame, g=cfg, stage=stage,
               units=SimpleNamespace(invcm=unit), timepfc=perf_counter,
               log=lambda tag, msg: messages.append((tag, msg)),
               read=read, write=write, split_traj_to_xyz=split,

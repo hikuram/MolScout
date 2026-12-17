@@ -40,15 +40,23 @@ def run(root):
     out.mkdir(exist_ok=True)
     save_config(config_to_dict(g), out / 'refinement_config.json')
     os.chdir(out)
-    df = evaluate(primary / TARGET_DIR / 'targets.traj', out, method, auxiliary=True,
-                  thermal_records=records_file, source_job_id=request['job_id'],
-                  source_artifact=TARGET_DIR + '/targets.traj', result_name='refinement.csv',
-                  refinement=True, exact_target_series=True)
-    tables = merge_refinement(primary, df, records)
-    if g.SAVE_FIG_ON:
-        for path, table in tables.items():
-            instant_plot(table, None if path.parent.name == 'optpoints' else getattr(g, 'PEAK_IDX', None),
-                         str(primary / ('fig_' + path.stem + '.png')))
+    from run_metrics import measure
+    with measure(primary, method, "deferred"):
+        df = evaluate(primary / TARGET_DIR / 'targets.traj', out, method, auxiliary=True,
+                      thermal_records=records_file, source_job_id=request['job_id'],
+                      source_artifact=TARGET_DIR + '/targets.traj', result_name='refinement.csv',
+                      refinement=True, exact_target_series=True)
+        tables = merge_refinement(primary, df, records)
+        if config.get("IRC_CHAIN"):
+            from irc_chain import report_refined
+            plan = read_json(primary / "irc_chain.json")
+            for path, table in tables.items():
+                if path.name == Path(g.R_CSV).name:
+                    report_refined(plan, table, method, g.SAVE_FIG_ON, primary)
+        elif g.SAVE_FIG_ON:
+            for path, table in tables.items():
+                instant_plot(table, None if path.parent.name == 'optpoints' else getattr(g, 'PEAK_IDX', None),
+                             str(primary / ('fig_' + path.stem + '.png')))
     timing = primary / g.TIME_LOG_NAME
     with timing.open('a') as handle:
         handle.write(f"* Deferred_Refinement   | {df['time_evaluation [s]'].sum():>12.2f} s  *\n")

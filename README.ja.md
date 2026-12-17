@@ -1,5 +1,7 @@
 # MolScout
 
+> **Phase 4.4・4.5・5.1**　[IRCの自動連結と間引き・多段反応図・工程別の評価回数と計算時間](docs/10_irc_performance.ja.md)。Chemiscopeには短縮凡例と対応表を追加しました。
+
 > **Phase 4.1～4.3**　[IRC端点評価・XYZ貼り付け・Results / Chemiscopeからの追加計算](docs/09_followup.ja.md)。本体と各Workerを同じコードに更新してください。
 
 > **Experimental Phase 3.4-3.5:** [Artifact evaluation and same-job DFT refinement](docs/08_worker_phase3_4_5.ja.md). Update the application, dispatcher and worker images together.

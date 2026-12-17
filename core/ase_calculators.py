@@ -438,4 +438,9 @@ def make_calculator(calc_type, atoms, base_name):
     else:
         sys.exit(f"error: incorrect calc type: {calc_type}")
         
-    return calculator
+    from run_metrics import instrument
+    # Count PET on the shared inference engine, below its second cache.
+    if calc_type == "upet-omol":
+        instrument(calculator._engine)
+        return calculator
+    return instrument(calculator)

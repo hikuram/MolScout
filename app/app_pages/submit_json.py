@@ -9,6 +9,7 @@ from typing import Any
 
 import streamlit as st
 
+from app_ui.submit_inputs import queue_button
 from app_core.job_manifest import manifest_input, write_job_manifest
 from app_core.job_runner import build_command
 from app_core.json_submission import (
@@ -388,11 +389,10 @@ else:
         ]
         st.dataframe(input_preview_rows(preview_records), hide_index=True, width="stretch")
 
-submitted = st.button(
-    "Submit",
+submitted = queue_button(
+    st.button, "Submit", f"{session_id}_{source_token}_json",
     type="primary",
     icon=":material/queue:",
-    key=f"{session_id}_{source_token}_json_submit_button",
 )
 
 if not submitted:

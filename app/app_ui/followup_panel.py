@@ -16,7 +16,7 @@ from app_core.system_monitor import storage_admission_status
 from app_core.worker_contract import read_json
 from app_ui import views
 from app_ui.i18n import t
-from app_ui.submit_inputs import memory_file
+from app_ui.submit_inputs import memory_file, queue_button
 
 
 def render_irc_summary(job):
@@ -137,7 +137,7 @@ def render_cross_submit(session):
     model = st.selectbox(t("Evaluation model"), options, index=options.index(info["model"]))
     forces = st.checkbox(t("Export forces"))
     auxiliary = st.checkbox(t("Model-specific observables"), value=True)
-    if st.button(t("Add job to queue"), type="primary"):
+    if queue_button(st.button, t("Add job to queue"), key, type="primary"):
         try:
             _queue_cross(parent, info["artifact"], model, forces, auxiliary)
             st.session_state.pop(key)
@@ -197,7 +197,7 @@ def render_followup(session, job, *, preferred=(), frame=None):
             st.caption(t("Open Submit to change inherited settings before queuing."))
         cols = st.columns(2)
         edit = cols[0].button(t("Open in Submit"), key=key + "_edit", type="primary")
-        now = cols[1].button(t("Queue now"), key=key + "_now")
+        now = queue_button(cols[1].button, t("Queue now"), key + "_now")
         if not (edit or now):
             return
         try:

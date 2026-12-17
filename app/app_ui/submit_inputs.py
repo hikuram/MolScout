@@ -139,3 +139,19 @@ def show_snapshot(draft):
     else:
         st.caption(t("No parent profile available. Using the session PySCF profile."))
     return draft, [memory_file(*item) for item in draft["files"]]
+
+
+def _accept_click(counter, generation):
+    # A retry from the same rendered button carries the previous generation.
+    if st.session_state.get(counter, 0) == generation:
+        st.session_state[counter] = generation + 1
+        st.session_state[counter + "_clicked"] = True
+
+
+def queue_button(widget, label, scope, **kwargs):
+    """Consume one click per rendered button, allowing deliberate resubmission."""
+    counter = "_queue_generation_" + scope
+    generation = st.session_state.get(counter, 0)
+    widget(label, key=f"enqueue_{scope}_{generation}", on_click=_accept_click,
+           args=(counter, generation), **kwargs)
+    return st.session_state.pop(counter + "_clicked", False)

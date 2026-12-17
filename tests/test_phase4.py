@@ -262,3 +262,66 @@ def test_cross_followup(gui, parent, monkeypatch):
     assert json.loads((root / "pyscf_config.json").read_text())["origin"] == "parent"
     assert job["source_job_id"] == "original"
     assert Path(job["inputs"][0]).read_bytes() == (Path(parent["output_dir"]) / "path.traj").read_bytes()
+
+
+def test_cat_irc_submit_and_preview(gui, parent, monkeypatch):
+    views, _, queued = gui
+    app = submit_app(monkeypatch)
+    app.session_state["followup_prefill"] = prepare_followup(
+        parent, "CAT", [("path.traj", "All frames", 0)], views.CONCAT_SUBMIT_DEFAULTS, container=True)
+    app.run()
+    app.checkbox(key="test_irc_chain").check().run()
+    app.selectbox(key="test_irc_chain_thin").select("stride").run()
+    assert app.checkbox(key="test_cat_do_opt").disabled
+    next(b for b in app.button if b.label == "Preview IRC junctions").click().run()
+    assert not app.error and not app.exception and not queued
+    next(b for b in app.button if b.label == "Add job to queue").click().run()
+    assert not app.error and not app.exception
+    job, = queued
+    root = Path(job["output_dir"]).parent
+    args = worker_args(make_request(job, root), root)
+    cfg = json.loads(Path(args.config).read_text())
+    assert not cfg["REFINE_INPUT_ON"] and cfg["INIT_RECALC_MODE_ON"]
+    assert cfg["IRC_CHAIN"]["thin"] == "stride"
+    assert cfg["IRC_CHAIN"]["sources"][0]["artifact"] == "path.traj"
+    assert read(args.catfiles[0], 1).get_potential_energy() == 6.
+
+
+def test_distinct_cat_inputs(gui, parent):
+    views, queue, queued = gui
+    draft = make_draft(views, parent, "CAT")
+    draft["files"] = [("irc.traj", draft["irc_files"][0][1])] * 2
+    queue(dict(session_id="test"), draft)
+    job, = queued
+    assert len(set(job["inputs"])) == 2
+
+
+def test_repeated_click_generation(gui, parent, monkeypatch):
+    app = submit_app(monkeypatch)
+    app.session_state["followup_prefill"] = make_draft(gui[0], parent, "TS optimization + IRC")
+    app.run()
+    key = "enqueue_test_path_"
+    app.button(key=key+"0").click().run()
+    assert len(gui[2]) == 1 and not app.exception
+    app.run()
+    assert len(gui[2]) == 1
+    app.button(key=key+"1").click().run()
+    assert len(gui[2]) == 2 and not app.exception
+
+
+def test_ignore_old_button_callback(monkeypatch):
+    from app_ui import submit_inputs
+    state = {}
+    monkeypatch.setattr(submit_inputs.st, "session_state", state)
+    callbacks = []
+    def button(label, **kwargs):
+        callbacks.append((kwargs["on_click"], kwargs["args"]))
+    assert not submit_inputs.queue_button(button, "Queue", "submit")
+    first, args = callbacks[0]
+    first(*args)
+    assert submit_inputs.queue_button(button, "Queue", "submit")
+    first(*args)
+    assert not submit_inputs.queue_button(button, "Queue", "submit")
+    second, args = callbacks[1]
+    second(*args)
+    assert submit_inputs.queue_button(button, "Queue", "submit")

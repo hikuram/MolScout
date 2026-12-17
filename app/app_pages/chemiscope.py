@@ -20,6 +20,7 @@ from app_core.trajectory_viewer import (
     build_chemiscope_dataset,
     build_frame_table,
     finite_column,
+    legend_labels,
     load_frame_properties_csv,
     load_structures,
     merge_frame_properties,
@@ -203,6 +204,8 @@ def series_label_for_source(
         return job_id
     if mode == "Job Note":
         return job_note or job_id
+    if mode == "Job Note + Job ID":
+        return f"{job_note} | {job_id}" if job_note else job_id
     if mode == "Job ID + Job Note":
         return f"{job_id} | {job_note}" if job_note else job_id
     if mode == "Source path":
@@ -850,7 +853,15 @@ with st.container(border=True):
                 )
     else:
         only_row = series_rows[0]
-        series_label_by_source[only_row["source"]] = only_row["source"]
+        series_label_by_source[only_row["source"]] = only_row["job_note"] or only_row["job_id"]
+
+    legend_mode = st.radio(t("Legend"), ["Short", "Numbered", "Full"], horizontal=True,
+                           format_func=t, key=f"{session_id}_legend")
+    series_label_by_source = legend_labels(series_label_by_source, legend_mode)
+    with st.expander(t("Series key")):
+        st.dataframe([{t("Legend"): series_label_by_source[row["source"]], "Job": row["job_id"],
+                       "Job Note": row["job_note"], "Trajectory": row["trajectory"]}
+                      for row in series_rows], hide_index=True)
 
 all_structures: list = []
 frame_tables: list[pd.DataFrame] = []
@@ -970,6 +981,11 @@ scan_unified_column: str | None = None
 scan_unify_detail = ""
 if len(loaded_trajectories) > 1 and unify_scan_targets:
     frame_table, scan_unified_column, scan_unify_detail = unify_scan_target_columns(frame_table)
+
+has_breaks = "irc_block" in frame_table and frame_table["irc_block"].nunique() > 1
+if has_breaks:
+    join_points = False
+    st.warning(t("Unverified IRC junctions. Connecting lines are disabled in Chemiscope."))
 
 if property_messages:
     with st.expander("Property source warnings", expanded=False):
@@ -1095,9 +1111,13 @@ with right:
         plot_df = plot_df.replace([np.inf, -np.inf], np.nan).dropna(
             subset=["__plot_x", "__plot_y"]
         )
+        if has_breaks:
+            blocks = frame_table.loc[plot_df.index, "irc_block"]
+            for block in blocks.dropna().unique():
+                plot_df.loc[blocks == block, "series_label"] += f" / {int(block)}"
         if plot_df.empty:
             st.info("No finite values are available for the selected axes.")
-        elif len(loaded_trajectories) > 1:
+        elif len(loaded_trajectories) > 1 or has_breaks:
             # Keep long-form rows so each trajectory can have its own measured
             # SCAN coordinates. Pivoting on floating-point X values creates NaN
             # gaps whenever two scans do not hit exactly the same coordinates.

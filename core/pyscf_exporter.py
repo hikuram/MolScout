@@ -25,10 +25,11 @@ def _resolve_pyscf_method(calc: Any) -> Any:
     Resolve the most useful PySCF mean-field-like object from an ASE calculator.
 
     Source priority:
-    1. calc.method
-    2. calc.method_scan
-    3. calc.g_scanner.base
-    4. calc.g_scanner.method
+    1. calc.e_scanner (PySCFCalculator energy-only calculation)
+    2. calc.method
+    3. calc.method_scan
+    4. calc.g_scanner.base
+    5. calc.g_scanner.method
 
     However, among available candidates, prefer one that already carries
     runtime results needed for export.
@@ -37,6 +38,7 @@ def _resolve_pyscf_method(calc: Any) -> Any:
         raise RuntimeError("atoms.calc is None. No PySCF calculator is attached.")
 
     candidates = [
+        getattr(calc, "e_scanner", None),
         getattr(calc, "method", None),
         getattr(calc, "method_scan", None),
     ]
@@ -60,7 +62,7 @@ def _resolve_pyscf_method(calc: Any) -> Any:
     if not valid:
         raise RuntimeError(
             "Could not resolve a PySCF method object from atoms.calc. "
-            "Expected one of: calc.method, calc.method_scan, or calc.g_scanner.base."
+            "Expected calc.e_scanner, calc.method, calc.method_scan, or calc.g_scanner.base."
         )
 
     def score(obj: Any) -> tuple[int, int]:

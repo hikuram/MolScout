@@ -235,6 +235,9 @@ def compare_primary_with_pet(
         load_error = ""
         try:
             calculator = make_calculator(model, precision, device)
+            if calculator_factory is None:
+                from run_metrics import instrument
+                instrument(calculator)
         except Exception as exc:
             load_error = f"{type(exc).__name__}: {exc}"
             log("Warn", f"Cross-backend {model}: could not load model: {load_error}")

@@ -134,12 +134,16 @@ def prepare_followup(parent, preset, selections, defaults, *, container):
         raise ValueError("Select an available structure.")
     if preset != "CAT" and len(selections) != (2 if preset == "Path search" else 1):
         raise ValueError("Incorrect number of inputs.")
-    files, sources = [], []
+    files, sources, irc_sources, irc_files = [], [], [], []
     for n, (artifact, how, index) in enumerate(selections):
         if how == "All frames" and preset not in ("Single point", "CAT"):
             raise ValueError("Select one frame per structure.")
         name = ("reactant.xyz", "product.xyz")[n] if preset == "Path search" else f"source_{n+1:03d}.xyz"
         file, source = snapshot(root, artifact, how, index, name)
+        if preset == "CAT" and how == "All frames" and artifact.lower().endswith(".traj"):
+            from .irc_jobs import source_record
+            irc_sources.append(source_record(root, parent["job_id"], artifact))
+            irc_files.append((name.replace(".xyz", ".traj"), (root / artifact).read_bytes()))
         files.append(file)
         sources.append(source)
     cfg = source_configuration(parent)
@@ -147,7 +151,7 @@ def prepare_followup(parent, preset, selections, defaults, *, container):
     return {"session_id": parent["session_id"], "parent_job_id": parent["job_id"],
             "name": f"{parent.get('name') or parent['job_id']}_{preset}",
             "preset": preset, "cat": preset in CAT_PRESETS, "values": values,
-            "files": files, "sources": sources,
+            "files": files, "sources": sources, "irc_sources": irc_sources, "irc_files": irc_files,
             "pyscf_config": read_json(root.parent / "pyscf_config.json"),
             "environment": {key: cfg[key] for key in ENV_KEYS if key in cfg}}
 
