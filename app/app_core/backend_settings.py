@@ -1,16 +1,27 @@
 """Phase 3 job routing and display helpers, independent of ML libraries."""
 from __future__ import annotations
 
-MLIP_METHODS = ('so3lr-tauri', 'orbmol', 'upet-omol')
+MLIP_METHODS = ('so3lr-tauri', 'orbmol', 'upet-omol', 'hyff-mol-pro')
 UPET_SIZES = ('s', 'l')
 DEFAULT_UPET_SIZE = 's'
+
+
+def validate_hyff_job(config, *, refine=False):
+    if str(config.get('ALPB_SOLVENT', 'None')) != 'None':
+        raise ValueError('HyFF-Mol-Pro is vacuum-only. Disable ALPB.')
+    if config.get('SCAN_MF_ON') or config.get('CROSS_BACKEND_MODELS'):
+        raise ValueError('HyFF-Mol-Pro requires a separate worker for cross-backend evaluation and cannot run MF-SCAN.')
+    if refine:
+        raise ValueError('Use deferred PySCF refinement after the HyFF worker exits.')
+    if config.get('DEVICE', 'cuda') not in ('cpu', 'cuda'):
+        raise ValueError('HyFF DEVICE must be cpu or cuda')
 
 
 def validate_upet_job(config, *, charge, refine=False):
     if config.get('UPET_SIZE', DEFAULT_UPET_SIZE) not in UPET_SIZES:
         raise ValueError('UPET_SIZE must be s or l')
-    # The pinned 1.0.0 checkpoints have not been validated for electronic-state
-    # conditioning. Never silently interpret a charged/open-shell calculation.
+    # The 1.0.0 checkpoints respond to charge and spin after reset, but the
+    # UPET 0.3.1 ASE cache misses state-only changes. See check_pet_omol_states.
     if int(charge) != 0 or int(config.get('MULT', 1)) != 1:
         raise ValueError('PET-OMol Primary is limited to neutral singlets until charge/spin conditioning is verified.')
     if refine or config.get('SCAN_MF_ON') or config.get('CROSS_BACKEND_MODELS'):
@@ -26,6 +37,8 @@ def method_display(job):
         return 'OrbMol-' + str(cfg.get('ORBMOL_VERSION', 'v2')) + ('+ALPB' if method.endswith('+alpb') else '')
     if method == 'so3lr-tauri':
         return 'Tauri-' + str(cfg.get('TAURI_SIZE', 'l')).upper()
+    if method == 'hyff-mol-pro':
+        return 'HyFF-Mol-Pro'
     if method == 'upet-omol':
         return 'PET-OMol-' + str(cfg.get('UPET_SIZE', DEFAULT_UPET_SIZE)).upper()
     return method

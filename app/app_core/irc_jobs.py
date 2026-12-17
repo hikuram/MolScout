@@ -29,6 +29,7 @@ def source_record(root, job_id, artifact):
             "orbmol+alpb": ("ORBMOL_VERSION", "ALPB_SOLVENT", "TBLITE_METHOD", "TBLITE_ACCURACY"),
             "so3lr-tauri": ("TAURI_RELEASE", "TAURI_SIZE", "TAURI_LR_CUTOFF"),
             "upet-omol": ("UPET_SIZE",),
+            "hyff-mol-pro": (),
         }
         if method in keys and all(k in cfg for k in keys[method]):
             source["level"] = {k: cfg[k] for k in ("CALC_TYPE", *keys[method])}

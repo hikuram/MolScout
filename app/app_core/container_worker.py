@@ -39,7 +39,7 @@ def main():
     args.config = str(runtime_config)
     packages = {}
     for name in ('ase', 'sella', 'pydmf', 'cyipopt', 'pyscf', 'gpu4pyscf', 'orb-models',
-                 'upet', 'torch', 'so3lr', 'jax', 'jaxlib', 'flax', 'jax-md', 'numpy', 'scipy'):
+                 'upet', 'hyff', 'torch', 'so3lr', 'jax', 'jaxlib', 'flax', 'jax-md', 'numpy', 'scipy'):
         try:
             packages[name] = importlib.metadata.version(name)
         except importlib.metadata.PackageNotFoundError:
@@ -56,6 +56,11 @@ def main():
                           upstream_lock_sha256=hashlib.sha256(lock.read_bytes()).hexdigest() if lock.is_file() else None)
     if request['worker'] == 'orbmol':
         provenance.update(model=f"orbmol-{args.orbmol_version or config.get('ORBMOL_VERSION', 'v2')}", precision='float64')
+    if request['worker'] == 'hyff':
+        from hyff_primary import WEIGHTS_SHA256
+        provenance.update(model='hyff-mol-pro-1.5', precision='float32', engine='eager',
+                          weights_sha256=WEIGHTS_SHA256, charge=args.charge,
+                          multiplicity=config.get('MULT', 1))
     if request['worker'] == 'upet':
         provenance.update(model=f"pet-omol-{config.get('UPET_SIZE', 's')}-1.0.0", precision='float64', electronic_state='neutral singlet only')
     atomic_json(root / 'worker_environment.json', provenance)

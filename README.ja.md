@@ -1,5 +1,7 @@
 # MolScout
 
+> **Phase 6**　[HyFF-Mol-Proの導入・経路探索・PET-OMolの電荷と多重度の検証](docs/11_hyff_pet.ja.md)。Workerのビルド手順と実機での確認項目を掲載しています。
+
 > **Phase 4.4・4.5・5.1**　[IRCの自動連結と間引き・多段反応図・工程別の評価回数と計算時間](docs/10_irc_performance.ja.md)。Chemiscopeには短縮凡例と対応表を追加しました。
 
 > **Phase 4.1～4.3**　[IRC端点評価・XYZ貼り付け・Results / Chemiscopeからの追加計算](docs/09_followup.ja.md)。本体と各Workerを同じコードに更新してください。

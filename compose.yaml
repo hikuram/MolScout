@@ -117,5 +117,17 @@ services:
         TORCH_INDEX: ${UPET_TORCH_INDEX:-https://download.pytorch.org/whl/cu130}
     command: ["python3", "-c", "print('UPET worker image; use the dispatcher')"]
 
+  hyff-worker:
+    image: molscout-hyff:local
+    profiles: [worker-images]
+    build:
+      context: .
+      dockerfile: workers/Dockerfile.mlip
+      target: hyff
+      args:
+        TORCH_VERSION: "2.7.1"
+        TORCH_INDEX: https://download.pytorch.org/whl/cu128
+    command: ["python3", "-c", "print('HyFF worker image, use the dispatcher')"]
+
 volumes:
   molscout_postgres:

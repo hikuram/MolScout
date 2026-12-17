@@ -57,7 +57,8 @@ def test_tauri_unsupported(config, refine):
 
 
 @pytest.mark.parametrize('method,image', [('so3lr-tauri','molscout-tauri:local'),
-    ('orbmol','molscout-orbmol:local'), ('upet-omol','molscout-upet:local')])
+    ('orbmol','molscout-orbmol:local'), ('upet-omol','molscout-upet:local'),
+    ('hyff-mol-pro','molscout-hyff:local')])
 def test_dispatcher_lifecycle(tmp_path, monkeypatch, method, image):
     monkeypatch.setenv('MOLSCOUT_HOST_DATA_DIR', str(tmp_path))
     spec = importlib.util.spec_from_file_location('test_dispatcher', ROOT / 'workers/dispatcher.py')

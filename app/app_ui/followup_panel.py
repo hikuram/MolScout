@@ -203,7 +203,7 @@ def render_followup(session, job, *, preferred=(), frame=None):
         try:
             if preset == "Cross-backend evaluation":
                 if now:
-                    _queue_cross(job, source, model, False, True)
+                    _queue_cross(job, source, model, model == "hyff-mol-pro", True)
                     return
                 st.session_state[f"{sid}_cross_draft"] = dict(job_id=job["job_id"], artifact=source, model=model)
             else:

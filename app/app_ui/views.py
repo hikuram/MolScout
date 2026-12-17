@@ -62,7 +62,7 @@ from app_core.cross_backend_settings import (
 )
 from app_core.tauri_settings import DEFAULT_TAURI_SIZE, TAURI_SIZES, validate_tauri_job
 from app_core.backend_settings import (MLIP_METHODS, DEFAULT_UPET_SIZE, UPET_SIZES,
-    validate_upet_job, primary_specs, method_display, workflow_display)
+    validate_upet_job, validate_hyff_job, primary_specs, method_display, workflow_display)
 from app_core.population_settings import (
     POPULATION_UI_DEFAULTS,
     population_config_overrides,
@@ -1819,6 +1819,9 @@ def render_method_live_controls(
             method_cols[2].selectbox("PET-OMol size", list(UPET_SIZES), key=upet_key,
                                      format_func=lambda size: size.upper())
             orbmol_version = st.session_state.get(orbmol_key, DEFAULT_ORBMOL_VERSION)
+        elif method == "hyff-mol-pro":
+            orbmol_version = st.session_state.get(orbmol_key, DEFAULT_ORBMOL_VERSION)
+            method_cols[2].caption(t("HyFF-Mol-Pro v1.5 · vacuum · FP32"))
         else:
             orbmol_version = method_cols[2].selectbox(
                 "OrbMol version", ORBMOL_VERSION_OPTIONS, key=orbmol_key,
@@ -2128,9 +2131,11 @@ def render_cross_backend_settings(
         with st.expander(t("Cross-backend MLIP Delta E (optional)"), expanded=False):
             model = st.selectbox("Evaluation model", options, key=model_key,
                 **selectbox_default_kwargs(model_key, options, "none"))
-            st.caption(f"After Primary completion: evaluate {target} in one independent job (FP64). "
+            precision = "float32" if model == "hyff-mol-pro" else "float64"
+            label = "FP32, energy and forces" if model == "hyff-mol-pro" else "FP64"
+            st.caption(f"After Primary completion: evaluate {target} in one independent job ({label}). "
                        "Tauri includes auxiliary observables. Other artifacts can be evaluated from Results.")
-        return {"cross_worker": True, "cross_model": model, "cross_precision": "float64", "cross_source": target}
+        return {"cross_worker": True, "cross_model": model, "cross_precision": precision, "cross_source": target}
 
     values: dict[str, object] = {}
     with st.expander(t("Cross-backend MLIP Delta E (optional)"), expanded=False):
@@ -3438,8 +3443,10 @@ def render_job_submission(session: dict) -> None:
                         extra_orbmol_version = col.selectbox("Additional OrbMol version", ORBMOL_VERSION_OPTIONS, key=f"{session_id}_extra_orbmol_version")
                     elif extra == "so3lr-tauri":
                         extra_tauri_size = col.selectbox("Additional Tauri size", list(TAURI_SIZES), index=2, key=f"{session_id}_extra_tauri_size", format_func=str.upper)
-                    else:
+                    elif extra == "upet-omol":
                         extra_upet_size = col.selectbox("Additional PET-OMol size", list(UPET_SIZES), key=f"{session_id}_extra_upet_size", format_func=str.upper)
+                    elif extra == "hyff-mol-pro":
+                        col.caption(t("HyFF-Mol-Pro v1.5 · vacuum · FP32"))
                 st.caption(f"{1 + len(additional_methods)} independent Primary jobs. In container mode, each job can include DFT refinement and a reserved cross-backend evaluation.")
 
         preview_scan_indices: list[int] = []
@@ -3727,6 +3734,9 @@ def submit_path(*,
         try:
             if candidate == "so3lr-tauri":
                 validate_tauri_job({**overrides, "TAURI_EXPORT_AUX": bool(tauri_export_aux)}, refine=bool(do_refine and not cross_worker_mode))
+            if candidate == "hyff-mol-pro":
+                inline = do_refine and (not cross_worker_mode or module_settings["refine_calc_type"] not in {"pyscf", "pyscf_high"})
+                validate_hyff_job({**overrides, **cross_backend_overrides}, refine=inline)
             if candidate == "upet-omol":
                 validate_upet_job({**overrides, "MULT": int(mult), **cross_backend_overrides}, charge=int(charge), refine=bool(do_refine and not cross_worker_mode))
         except ValueError as exc:
@@ -4361,6 +4371,12 @@ def submit_concat(*,
     if not result_name.endswith(".csv"):
         errors.append(t('Result CSV name must end with `.csv`.'))
     effective_method = "orbmol+alpb" if method == "orbmol" and alpb_solvent != "None" else method
+    if effective_method == "hyff-mol-pro":
+        try:
+            inline = do_refine and (not cross_worker_mode or module_settings["refine_calc_type"] not in {"pyscf", "pyscf_high"})
+            validate_hyff_job({"ALPB_SOLVENT": alpb_solvent, **cross_backend_overrides}, refine=inline)
+        except ValueError as exc:
+            errors.append(str(exc))
     if effective_method == "upet-omol":
         try:
             validate_upet_job({"UPET_SIZE": upet_size, "MULT": int(mult), "ALPB_SOLVENT": alpb_solvent, **cross_backend_overrides}, charge=int(charge), refine=bool(do_refine and not cross_worker_mode))

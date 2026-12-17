@@ -44,3 +44,16 @@ RUN if [ "$PREFETCH_UPET_CHECKPOINTS" = 1 ]; then \
     && echo 'aba2ca84306e9c51abe9172df05fb950507391c5412716c9a81883c320500093  /opt/MolScout/.cache/upet_models/models/pet-omol-l-v1.0.0.ckpt' | sha256sum -c -; fi
 ENV HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
 COPY . /opt/MolScout
+
+# V1.5 has an independent nvalchemi/torch stack. Fetch weights at build time
+# because the dispatcher runs every calculation without network access.
+FROM common AS hyff
+ARG HYFF_REV=1dda2f365b10283dadb24752941e601a76778c2b
+ENV HYFF_HOME=/opt/MolScout/.cache/hyff
+RUN python -m pip install --no-cache-dir -c /tmp/torch-constraint.txt \
+    "hyff @ https://codeload.github.com/Tencent-Hunyuan/Hyra-results/tar.gz/${HYFF_REV}#subdirectory=AI4Science/hyff" \
+    'safetensors==0.6.2' \
+    && python -m pip check \
+    && hyff download mol-pro \
+    && echo "ff790d86792a3dadc64c103ebbe752a1555f0693154119e39ffb0f717bf58d50  $HYFF_HOME/checkpoints/mol-pro/weights.safetensors" | sha256sum -c -
+COPY . /opt/MolScout

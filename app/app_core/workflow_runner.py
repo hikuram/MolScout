@@ -59,6 +59,8 @@ def apply_workflow_flags(args: argparse.Namespace) -> None:
         "TBLITE_METHOD": args.tblite_method,
     }
 
+    if args.method == "hyff-mol-pro":
+        workflow_overrides["ALPB_SOLVENT"] = "None"
     if args.workflow == "Figure refresh only":
         workflow_overrides.update({
             "TSOPT_ON": False,
@@ -68,7 +70,10 @@ def apply_workflow_flags(args: argparse.Namespace) -> None:
         })
 
     apply_config(g, workflow_overrides)
-    apply_config_file(g, args.config)
+    config = apply_config_file(g, args.config)
+    if args.method == "hyff-mol-pro" and not g.PRESERVE_CSV_ON:
+        from .backend_settings import validate_hyff_job
+        validate_hyff_job(config, refine=g.REFINE_ENERGY_ON)
 
 
 def build_script_argv(args: argparse.Namespace) -> list[str]:

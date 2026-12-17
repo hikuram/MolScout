@@ -21,7 +21,7 @@ CURRENT_DIR: str = "."
 TIME_LOG_NAME: str = "timing.log"
 
 # Calculation settings
-CALC_TYPE: str = "so3lr-tauri" # "orbmol", "orbmol+alpb", "pyscf", "pyscf_high"
+CALC_TYPE: str = "so3lr-tauri" # "orbmol", "orbmol+alpb", "upet-omol", "hyff-mol-pro", "pyscf", "pyscf_high"
 REFINE_CALC_TYPE: str = "pyscf_high"
 DEVICE: str = "cuda" # "cuda" or "cpu"
 

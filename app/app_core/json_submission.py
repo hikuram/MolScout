@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from .tauri_settings import DEFAULT_TAURI_SIZE, validate_tauri_job
-from .backend_settings import DEFAULT_UPET_SIZE, validate_upet_job
+from .backend_settings import DEFAULT_UPET_SIZE, validate_upet_job, validate_hyff_job
 
 
 class JsonSubmissionError(ValueError):
@@ -190,6 +190,12 @@ def parse_json_config(data: bytes) -> dict[str, Any]:
             validate_tauri_job(payload, refine=bool(payload.get("REFINE_ENERGY_ON", False) and payload.get("REFINE_CALC_TYPE", "pyscf_high") not in {"pyscf", "pyscf_high"}))
         except ValueError as exc:
             raise JsonSubmissionError(str(exc)) from exc
+    if str(payload["CALC_TYPE"]).lower() == "hyff-mol-pro":
+        try:
+            inline = payload.get("REFINE_ENERGY_ON") and payload.get("REFINE_CALC_TYPE", "pyscf_high") not in {"pyscf", "pyscf_high"}
+            validate_hyff_job(payload, refine=inline)
+        except ValueError as exc:
+            raise JsonSubmissionError(str(exc)) from exc
     if str(payload["CALC_TYPE"]).lower() == "upet-omol":
         try:
             validate_upet_job(payload, charge=payload["CHARGE"], refine=bool(payload.get("REFINE_ENERGY_ON", False) and payload.get("REFINE_CALC_TYPE", "pyscf_high") not in {"pyscf", "pyscf_high"}))
@@ -250,7 +256,7 @@ def workflow_steps(config: dict[str, Any]) -> dict[str, bool]:
         "ts_opt": bool(config.get("TSOPT_ON", True)),
         "irc": bool(config.get("IRC_ON", True)),
         "vib": bool(config.get("VIB_ON", True)),
-        "refine": bool(config.get("REFINE_ENERGY_ON", str(config.get("CALC_TYPE", "")) not in {"so3lr-tauri", "upet-omol"})),
+        "refine": bool(config.get("REFINE_ENERGY_ON", str(config.get("CALC_TYPE", "")) not in {"so3lr-tauri", "upet-omol", "hyff-mol-pro"})),
     }
 
 
@@ -314,7 +320,7 @@ def _method_defaults(config: dict[str, Any]) -> dict[str, object]:
         method = "orbmol"
         custom = "orbmol"
         solvent = str(config.get("ALPB_SOLVENT", "water"))
-    elif calc_type in {"so3lr-tauri", "upet-omol", "orbmol", "pyscf", "pyscf_high"}:
+    elif calc_type in {"so3lr-tauri", "upet-omol", "hyff-mol-pro", "orbmol", "pyscf", "pyscf_high"}:
         method = calc_type
         custom = calc_type
         solvent = "None"

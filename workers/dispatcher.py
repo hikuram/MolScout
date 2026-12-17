@@ -19,6 +19,7 @@ HOST_DATA = Path(os.environ['MOLSCOUT_HOST_DATA_DIR'])
 IMAGES = {'legacy': os.environ.get('MOLSCOUT_LEGACY_IMAGE', 'molscout-legacy:local'),
           'tauri': os.environ.get('MOLSCOUT_TAURI_IMAGE', 'molscout-tauri:local'),
           'orbmol': os.environ.get('MOLSCOUT_ORBMOL_IMAGE', 'molscout-orbmol:local'),
+          'hyff': os.environ.get('MOLSCOUT_HYFF_IMAGE', 'molscout-hyff:local'),
           'upet': os.environ.get('MOLSCOUT_UPET_IMAGE', 'molscout-upet:local')}
 TERMINAL = {'finished', 'failed', 'cancelled'}
 

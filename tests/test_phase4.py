@@ -325,3 +325,47 @@ def test_ignore_old_button_callback(monkeypatch):
     second, args = callbacks[1]
     second(*args)
     assert submit_inputs.queue_button(button, "Queue", "submit")
+
+
+@pytest.mark.parametrize("preset", ["TS optimization + IRC", "Geometry optimization"])
+def test_hyff_submit_from_solvated_source(gui, parent, preset, monkeypatch):
+    views, _, queued = gui
+    app = submit_app(monkeypatch)
+    app.session_state["followup_prefill"] = make_draft(views, parent, preset)
+    app.run()
+    prefix = "test_cat" if preset in CAT_PRESETS else "test"
+    app.selectbox(key=prefix + "_method").select("hyff-mol-pro").run()
+    assert not app.exception
+    next(b for b in app.button if b.label == "Add job to queue").click().run()
+    assert not app.exception and not app.error
+    job, = queued
+    assert job["method"] == "hyff-mol-pro"
+    assert job["config_overrides"]["ALPB_SOLVENT"] == "None"
+    assert make_request(job, Path(job["output_dir"]).parent)["worker"] == "hyff"
+
+
+def test_hyff_automatic_evaluation(gui, parent, monkeypatch):
+    from app_core import additional_jobs as jobs
+    monkeypatch.setattr(jobs, "get_session", lambda sid: {"session_id": sid, "pyscf_config": {}})
+    monkeypatch.setattr(jobs, "get_job", lambda *args: None)
+    parent["config_overrides"].update(CROSS_WORKER_MODEL="hyff-mol-pro", CROSS_WORKER_SOURCE="initial_path")
+    root = Path(parent["output_dir"])
+    (root / "path.traj").rename(root / "init_path.traj")
+    child = jobs.automatic_evaluation(parent)
+    assert child["config_overrides"]["EVALUATION_FORCES"]
+    assert child["config_overrides"]["ALPB_SOLVENT"] == "None"
+    assert Path(child["inputs"][0]).read_bytes() == (root / "init_path.traj").read_bytes()
+    assert make_request(child, Path(child["output_dir"]).parent)["worker"] == "hyff"
+
+
+def test_hyff_additional_primary(gui, parent, monkeypatch):
+    views, _, queued = gui
+    app = submit_app(monkeypatch)
+    app.session_state["followup_prefill"] = make_draft(views, parent, "Path search")
+    app.run()
+    app.multiselect(key="test_additional_primary_orbmol").select("hyff-mol-pro").run()
+    next(b for b in app.button if b.label == "Add job to queue").click().run()
+    assert not app.exception and not app.error
+    assert [j["method"] for j in queued] == ["orbmol+alpb", "hyff-mol-pro"]
+    assert [j["config_overrides"]["ALPB_SOLVENT"] for j in queued] == ["water", "None"]
+    assert len({j["output_dir"] for j in queued}) == 2

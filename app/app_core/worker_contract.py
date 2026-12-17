@@ -10,7 +10,7 @@ REQUEST = 'execution_request.json'
 STATUS = 'execution_status.json'
 CANCEL = 'execution_cancel.json'
 PATH_FIELDS = ('directory', 'reactant', 'product', 'input', 'config')
-METHODS = {'orbmol', 'orbmol+alpb', 'pyscf', 'pyscf_high', 'so3lr-tauri', 'upet-omol'}
+METHODS = {'orbmol', 'orbmol+alpb', 'pyscf', 'pyscf_high', 'so3lr-tauri', 'upet-omol', 'hyff-mol-pro'}
 
 
 def atomic_json(path, payload):
@@ -68,6 +68,10 @@ def route_worker(args, config):
         from .tauri_settings import validate_tauri_job
         validate_tauri_job(config, refine=refine)
         return 'tauri'
+    if method == 'hyff-mol-pro':
+        from .backend_settings import validate_hyff_job
+        validate_hyff_job(config, refine=refine)
+        return 'hyff'
     if method == 'upet-omol':
         from .backend_settings import validate_upet_job
         validate_upet_job(config, charge=args['charge'], refine=refine)
@@ -89,7 +93,7 @@ def execution_plan(args, config):
     cfg = dict(config)
     method = args['method']
     refine = bool(cfg.get('REFINE_ENERGY_ON', args.get('refine', False)))
-    deferred = (method in {'orbmol', 'orbmol+alpb', 'so3lr-tauri', 'upet-omol'}
+    deferred = (method in {'orbmol', 'orbmol+alpb', 'so3lr-tauri', 'upet-omol', 'hyff-mol-pro'}
                 and refine and cfg.get('REFINE_CALC_TYPE', 'pyscf_high') in {'pyscf', 'pyscf_high'}
                 and not cfg.get('SCAN_MF_ON') and not cfg.get('CROSS_BACKEND_MODELS')
                 and args.get('workflow') not in {'Figure refresh only', 'Single-point Evaluation', 'Energy Refinement'})
@@ -97,7 +101,7 @@ def execution_plan(args, config):
         cfg['REFINE_ENERGY_ON'] = False
     worker = route_worker(args, cfg)
     from .additional_settings import reserved_cross_model
-    if reserved_cross_model(cfg):
+    if reserved_cross_model(cfg, charge=args.get('charge')):
         if cfg.get('CROSS_BACKEND_MODELS'):
             raise ValueError('Do not combine legacy and independent cross-backend requests.')
         if cfg.get('CROSS_WORKER_SOURCE', 'optpoints') not in {'optpoints', 'initial_path'}:

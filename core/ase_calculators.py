@@ -390,7 +390,7 @@ def load_orbmol_model():
 def make_calculator(calc_type, atoms, base_name):
     """
     Initialize and return the appropriate ASE calculator based on the calc_type.
-    Supported types: 'pyscf', 'pyscf_high', 'orbmol', 'orbmol+alpb'.
+    Model-specific dependencies are imported only for the selected backend.
     """
     # PySCF
     if calc_type in ["pyscf", "pyscf_high"]:
@@ -403,6 +403,10 @@ def make_calculator(calc_type, atoms, base_name):
     elif calc_type == "so3lr-tauri":
         from tauri_aux import make_tauri_calculator
         calculator = make_tauri_calculator(atoms)
+
+    elif calc_type == "hyff-mol-pro":
+        from hyff_primary import make_hyff_calculator
+        calculator = make_hyff_calculator(atoms)
 
     elif calc_type == "upet-omol":
         from upet_primary import make_upet_calculator

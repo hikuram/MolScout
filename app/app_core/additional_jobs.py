@@ -120,7 +120,8 @@ def automatic_evaluation(parent):
         parent['cross_worker_status'] = f'Skipped: {artifact} unavailable; use Results to select another artifact.'
         save_job(parent)
         return None
-    child = stage_additional_job(parent, artifact, model, auxiliary=model.startswith('tauri-'), automatic=True)
+    child = stage_additional_job(parent, artifact, model, forces=model == 'hyff-mol-pro',
+                                 auxiliary=model.startswith('tauri-'), automatic=True)
     parent['cross_worker_status'] = child['status'].capitalize() + ': ' + child['job_id']
     parent['cross_worker_job_id'] = child['job_id']
     save_job(parent)

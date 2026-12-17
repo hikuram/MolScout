@@ -33,7 +33,7 @@ from traj_utils import extract_peaks_from_traj, traj_to_xyz, write_energies, \
 from utils import log, read
 from irc_summary import write_summary
 from run_metrics import measure, stage
-from config_manager import apply_config, apply_config_file, config_to_dict, save_config
+from config_manager import apply_config, load_config, config_to_dict, save_config
 from input_validation import (
     error as validation_error,
     read_structure_file_strict,
@@ -445,8 +445,8 @@ def process_local_maxima():
                         with stage("IRC setup and output"):
                             write_energies(path["file"])
                 except Exception as e:
-                    record["error"] = str(e)
-                    log("Warn", f"IRC failed for {base_name}: {e}")
+                    record["error"] = str(e) or type(e).__name__
+                    log("Warn", f"IRC failed for {base_name}: {record['error']}")
                     irc_result = [None, None]
                     
                 t_irc = timepfc() - t_irc_start
@@ -1169,7 +1169,9 @@ def irc_img(xyz_name: str, record: dict) -> List[float]:
     opt = AdaptiveIRC(
         img, trajectory=img_name+'_irc.traj', logfile=img_name+"_irc.log",
         dx=g.IRC_DX_INIT, max_dx=g.IRC_DX_MAX, min_dx=g.IRC_DX_MIN,
-        eta=1e-4, gamma=0.4
+        # A larger finite-difference displacement reduces FP32 force noise
+        # in the initial IRC Hessian. Keep the path step and tolerances unchanged.
+        eta=1e-3 if g.CALC_TYPE == "hyff-mol-pro" else 1e-4, gamma=0.4
     )
     ts_positions = img.positions.copy()
     for direction in ("forward", "reverse"):
@@ -1959,7 +1961,7 @@ def csv_has_missing_initial_energies(csv_file):
 
 
 def write_cat_initial_energies(traj_name, csv_name):
-    if getattr(g, "INIT_RECALC_MODE_ON", False) or g.CALC_TYPE in {"so3lr-tauri", "upet-omol"}:
+    if getattr(g, "INIT_RECALC_MODE_ON", False) or g.CALC_TYPE in {"so3lr-tauri", "upet-omol", "hyff-mol-pro"}:
         write_energies(traj_name, csv_name, energy_recalc=True)
         return
     write_energies(traj_name, csv_name)
@@ -1990,7 +1992,13 @@ def main():
     parser.add_argument("-i", "--input", type=str, default=None, help="input .traj or .xyz file")
     parser.add_argument("-rs", "--result", type=str, default=None, help="resulting dataframe .csv file")
     args = parser.parse_args()
-    apply_config_file(g, args.config)
+    file_config = load_config(args.config) if args.config else {}
+    if file_config:
+        apply_config(g, file_config)
+    if (args.method or g.CALC_TYPE) == "hyff-mol-pro":
+        solvent = args.alpb_solvent if args.alpb_solvent is not None else file_config.get("ALPB_SOLVENT", "None")
+        if str(solvent) != "None":
+            sys.exit("abort: HyFF-Mol-Pro is vacuum-only. Disable ALPB.")
     
     log("System", f"Starting MolScout at {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
 
@@ -2095,6 +2103,10 @@ def main():
     if g.CALC_TYPE == "so3lr-tauri":
         if not g.PRESERVE_CSV_ON and (g.REFINE_ENERGY_ON or g.SCAN_MF_ON or g.CROSS_BACKEND_MODELS):
             sys.exit("abort: Tauri worker does not support inline DFT refinement, MF-SCAN or cross-backend evaluation in Phase 1/2")
+    if g.CALC_TYPE == "hyff-mol-pro" and not g.PRESERVE_CSV_ON:
+        if g.REFINE_ENERGY_ON or g.SCAN_MF_ON or g.CROSS_BACKEND_MODELS:
+            sys.exit("abort: use the independent HyFF worker and deferred DFT or a separate evaluation")
+        g.ALPB_SOLVENT = "None"
     if g.CALC_TYPE == "upet-omol" and not g.PRESERVE_CSV_ON:
         if g.CHARGE != 0 or g.MULT != 1 or g.UPET_SIZE not in {"s", "l"}:
             sys.exit("abort: PET-OMol Primary requires neutral singlet and size s/l")
@@ -2163,7 +2175,7 @@ def run_calculations():
             process_local_maxima()
             
     elif not getattr(g, 'PRESERVE_CSV_ON', False):
-        if getattr(g, 'INIT_RECALC_MODE_ON', False) or g.CALC_TYPE in {"so3lr-tauri", "upet-omol"}:
+        if getattr(g, 'INIT_RECALC_MODE_ON', False) or g.CALC_TYPE in {"so3lr-tauri", "upet-omol", "hyff-mol-pro"}:
             #Ignore the file's energy, strictly recalculate
             with stage("input energy"):
                 write_energies(g.I_TRAJ, g.R_CSV, energy_recalc=True)

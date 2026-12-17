@@ -15,7 +15,7 @@ from app_core.worker_contract import execution_plan, atomic_json, read_json, STA
 
 
 @pytest.mark.parametrize('method,worker', [('orbmol','orbmol'), ('orbmol+alpb','orbmol'),
-    ('so3lr-tauri','tauri'), ('upet-omol','upet')])
+    ('so3lr-tauri','tauri'), ('upet-omol','upet'), ('hyff-mol-pro','hyff')])
 def test_same_job_dft_plan(method, worker):
     args = dict(method=method, charge=0, refine=True, workflow='IRC workflow only')
     config = dict(MULT=1, REFINE_CALC_TYPE='pyscf_high')

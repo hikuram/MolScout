@@ -14,13 +14,15 @@ from ase_calculators import make_calculator
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--method', choices=['orbmol', 'upet-omol'], required=True)
+    p.add_argument('--method', choices=['orbmol', 'upet-omol', 'hyff-mol-pro'], required=True)
     p.add_argument('--variant', required=True)
     p.add_argument('--device', choices=['cpu', 'cuda'], default='cuda')
     p.add_argument('--alpb', default=None)
     args = p.parse_args()
     if args.method == 'orbmol' and args.variant not in {'v1', 'v2'}:
         p.error('OrbMol variant must be v1/v2')
+    if args.method == 'hyff-mol-pro' and (args.variant != 'mol-pro' or args.alpb):
+        p.error('HyFF variant must be mol-pro, vacuum only')
     if args.method == 'upet-omol' and (args.variant not in {'s', 'l'} or args.alpb):
         p.error('UPET variant must be s/l, vacuum only')
     import torch
