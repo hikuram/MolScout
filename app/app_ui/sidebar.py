@@ -44,6 +44,7 @@ DB_SELECTED_JOB_IDS_STATE_KEY = "database_selected_job_ids"
 DB_ARCHIVE_FLAT_STATE_KEY = "database_archive_flat"
 DB_ARCHIVE_MERGED_STATE_KEY = "database_archive_merged_csv"
 DB_PENDING_MULTI_SELECTION_STATE_KEY = "database_pending_multi_selection"
+DB_PENDING_SELECTION_STATE_KEY = "database_pending_selection"
 DB_JOB_TABLE_SYNC_STATE_KEY = "database_job_table_sync"
 
 
@@ -581,54 +582,105 @@ def set_database_selection(session_id: str, job_id: str = "") -> None:
     _persist_database_query_target(normalized_session_id, normalized_job_id)
 
 
-def set_database_multi_selection(session_id: str, job_ids: list[str]) -> None:
-    """Queue a multi-job table selection for the next sidebar render."""
-    normalized = [str(job_id) for job_id in job_ids if str(job_id)]
-    st.session_state[DB_PENDING_MULTI_SELECTION_STATE_KEY] = {
+def queue_database_selection(
+    session_id: str,
+    job_ids: list[str],
+    *,
+    focused_job_id: str = "",
+    multi_mode: bool | None = None,
+) -> None:
+    """Queue a single- or multi-job database selection for the next rerun."""
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for job_id in job_ids:
+        value = str(job_id or "")
+        if value and value not in seen:
+            normalized.append(value)
+            seen.add(value)
+    st.session_state[DB_PENDING_SELECTION_STATE_KEY] = {
         "session_id": str(session_id or ""),
         "job_ids": normalized,
+        "focused_job_id": str(focused_job_id or ""),
+        "multi_mode": multi_mode,
     }
 
 
-def _apply_pending_database_multi_selection(sessions: list[dict]) -> None:
-    pending = st.session_state.pop(DB_PENDING_MULTI_SELECTION_STATE_KEY, None)
+def open_in_database_page(
+    page_path: str,
+    session_id: str,
+    job_ids: list[str],
+    *,
+    focused_job_id: str = "",
+    multi_mode: bool | None = None,
+) -> None:
+    """Queue selection state and switch directly to Results or Chemiscope."""
+    queue_database_selection(
+        session_id,
+        job_ids,
+        focused_job_id=focused_job_id,
+        multi_mode=multi_mode,
+    )
+    st.switch_page(page_path)
+
+
+def set_database_multi_selection(session_id: str, job_ids: list[str]) -> None:
+    """Queue a multi-job table selection for the next sidebar render."""
+    queue_database_selection(session_id, job_ids, multi_mode=True)
+
+
+def _apply_pending_database_selection(sessions: list[dict]) -> None:
+    pending = st.session_state.pop(DB_PENDING_SELECTION_STATE_KEY, None)
+    if pending is None:
+        legacy = st.session_state.pop(DB_PENDING_MULTI_SELECTION_STATE_KEY, None)
+        if isinstance(legacy, dict):
+            pending = {**legacy, "multi_mode": True}
     if not isinstance(pending, dict):
         return
 
     session_id = str(pending.get("session_id") or "")
     requested_job_ids = [str(job_id) for job_id in pending.get("job_ids", []) if str(job_id)]
+    requested_focus = str(pending.get("focused_job_id") or "")
     session_ids = {str(item.get("session_id") or "") for item in sessions}
     if session_id not in session_ids:
         return
 
     jobs = list_jobs(session_id)
-    available_job_ids = [str(item.get("job_id") or "") for item in jobs]
+    available_job_ids = {str(item.get("job_id") or "") for item in jobs}
     selected_job_ids = [job_id for job_id in requested_job_ids if job_id in available_job_ids]
     if not selected_job_ids:
         return
 
-    active_job_id = selected_job_ids[0]
+    active_job_id = requested_focus if requested_focus in selected_job_ids else selected_job_ids[0]
+    requested_multi = pending.get("multi_mode")
+    multi_enabled = (len(selected_job_ids) > 1) if requested_multi is None else bool(requested_multi)
+
+    # Clear any stale selectbox callback marker so explicit navigation wins.
+    st.session_state.pop(PENDING_WIDGET_SESSION_STATE_KEY, None)
     persist_selected_session(session_id)
     # Safe because pending database state is applied before the shared widget.
     st.session_state[SESSION_SELECTOR_WIDGET_KEY] = session_id
     st.session_state[DB_SELECTED_JOB_STATE_KEY] = active_job_id
     st.session_state[DB_JOB_SELECTOR_WIDGET_KEY] = active_job_id
-    st.session_state[DB_MULTI_JOB_MODE_STATE_KEY] = True
-    st.session_state[DB_MULTI_JOB_MODE_WIDGET_KEY] = True
-    st.session_state[DB_SELECTED_JOB_IDS_STATE_KEY] = selected_job_ids
+    st.session_state[DB_MULTI_JOB_MODE_STATE_KEY] = multi_enabled
+    st.session_state[DB_MULTI_JOB_MODE_WIDGET_KEY] = multi_enabled
+    st.session_state[DB_SELECTED_JOB_IDS_STATE_KEY] = selected_job_ids if multi_enabled else [active_job_id]
     st.session_state[DB_JOB_TABLE_SYNC_STATE_KEY] = {
         "session_id": session_id,
-        "job_ids": selected_job_ids,
+        "job_ids": selected_job_ids if multi_enabled else [active_job_id],
     }
-    _persist_database_query_target(session_id, active_job_id)
-
+    _persist_database_query_target(
+        session_id,
+        active_job_id,
+        selected_job_ids if multi_enabled else [],
+        sync_job_ids=True,
+    )
 
 
 def prepare_database_sidebar_state() -> list[dict]:
     """Apply database deep-link/pending state before the shared widget exists."""
     sessions = list_sessions()
     _apply_database_query_target(sessions)
-    _apply_pending_database_multi_selection(sessions)
+    _apply_pending_database_selection(sessions)
     return sessions
 
 def _archive_signature(jobs: list[dict], job_ids: tuple[str, ...]) -> tuple[tuple[str, str, str], ...]:

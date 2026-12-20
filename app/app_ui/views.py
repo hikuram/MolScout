@@ -2670,34 +2670,170 @@ def sidebar_monitor_fragment() -> None:
         render_log_viewer(log_text, key="monitor_worker_log", height=200)
 
 
+def _render_job_row_card(
+    job: dict,
+    *,
+    scope_prefix: str,
+    index: int,
+    time_field: str,
+    show_chemiscope: bool,
+) -> None:
+    from app_ui.badges import method_badge_md, priority_badge_md, status_badge_md, workflow_badges_md
+    from app_ui.sidebar import database_page_url, open_in_database_page
+
+    session_id = str(job.get("session_id") or "")
+    job_id = str(job.get("job_id") or "")
+    status = str(job.get("status") or "")
+    note = str(job.get("notes") or "").strip()
+    owner = str(job.get("owner_label") or "anonymous")
+    stamp = format_app_time(
+        job.get(time_field) or job.get("updated_at") or job.get("created_at")
+    )
+
+    badges = " ".join(
+        part
+        for part in (
+            status_badge_md(status),
+            priority_badge_md(job),
+            f"**`{job_id}`**",
+            method_badge_md(method_display(job)),
+            workflow_badges_md(job),
+        )
+        if part
+    )
+
+    with st.container(border=True):
+        info_col, action_col = st.columns([3.4, 1.6], vertical_alignment="center")
+        with info_col:
+            st.markdown(badges)
+            meta_bits = [f"`{session_id}`", owner, stamp]
+            source = job.get("source_job_id") or job.get("parent_job_id")
+            if source:
+                meta_bits.append(f"from `{source}`")
+            if note:
+                meta_bits.append(note)
+            st.caption(" · ".join(meta_bits))
+            if status in {"running", "cancel_requested"} and job.get("status_message"):
+                st.caption(str(job["status_message"]))
+
+        with action_col:
+            with st.container(horizontal=True, horizontal_alignment="right"):
+                if st.button(
+                    t("Results"),
+                    icon=":material/monitoring:",
+                    key=f"{scope_prefix}_res_{index}_{session_id}_{job_id}",
+                ):
+                    open_in_database_page("app_pages/results.py", session_id, [job_id])
+
+                if show_chemiscope and status == "completed":
+                    if st.button(
+                        t("Chemiscope"),
+                        icon=":material/animation:",
+                        key=f"{scope_prefix}_chemi_{index}_{session_id}_{job_id}",
+                    ):
+                        open_in_database_page("app_pages/chemiscope.py", session_id, [job_id])
+
+                results_url = database_page_url("results", session_id, job_id)
+                if results_url:
+                    st.link_button(
+                        "",
+                        results_url,
+                        icon=":material/open_in_new:",
+                        help=t("Open Results in a new tab"),
+                    )
+
+
 def render_queue_panel() -> None:
-    cols = st.columns([1, 1])
+    cols = st.columns([3, 1], vertical_alignment="center")
     cols[0].markdown("## :material/lan: Shared queue")
     with cols[1]:
         if st.button(t(':material/refresh: Refresh view'), width="stretch"):
             st.rerun()
 
     state = sync_queue_state()
-    jobs = []
+    queue_jobs: list[dict] = []
     for item in state["jobs"]:
-        job = reload_job(item["session_id"], item["job_id"])
+        job = get_job(item["session_id"], item["job_id"])
         if job:
-            jobs.append(
-                {
-                    "session": item["session_id"],
-                    "job_id": item["job_id"],
-                    "status": job["status"],
-                    "method": method_display(job),
-                    "workflow": workflow_display(job),
-                    "owner": job.get("owner_label", "anonymous"),
-                    "job note": job.get("notes", ""),
-                    "created_at": format_app_time(job.get("created_at", "")),
-                }
-            )
-    if jobs:
-        st.dataframe(pd.DataFrame(jobs), hide_index=True, height=240)
-    else:
+            queue_jobs.append(job)
+
+    if not queue_jobs:
         st.info(t('No jobs are currently in the queue.'))
+        return
+
+    st.caption(
+        t("Workflow badges: I = Initial Path, T = TSopt, R = IRC, V = Vib/Thermo, E = Energy Refine (gray = off).")
+    )
+    for idx, job in enumerate(queue_jobs):
+        _render_job_row_card(
+            job,
+            scope_prefix="queue_active",
+            index=idx,
+            time_field="started_at" if job.get("status") == "running" else "created_at",
+            show_chemiscope=False,
+        )
+
+
+def render_recent_finished_panel(selected_session_id: str = "") -> None:
+    from app_core.database import list_recent_jobs
+
+    header_cols = st.columns([2.2, 1.8], vertical_alignment="center")
+    header_cols[0].markdown("### :material/history: " + t("Recently finished"))
+
+    scope_options = [t("All sessions"), t("Selected session")] if selected_session_id else [t("All sessions")]
+    scope_key = "queue_recent_scope"
+    if st.session_state.get(scope_key) not in scope_options:
+        st.session_state[scope_key] = scope_options[0]
+    with header_cols[1]:
+        scope = (
+            st.segmented_control(
+                "recent scope",
+                scope_options,
+                key=scope_key,
+                label_visibility="collapsed",
+            )
+            or scope_options[0]
+        )
+
+    expand_key = "queue_recent_expanded"
+    expanded = bool(st.session_state.get(expand_key, False))
+    target_limit = 20 if expanded else 5
+    filter_session = selected_session_id if scope == t("Selected session") else ""
+
+    fetched = list_recent_jobs(
+        session_id=filter_session,
+        statuses=("completed", "failed", "cancelled"),
+        order_by="finished",
+        limit=target_limit + 1,
+    )
+    has_more = len(fetched) > target_limit
+    recent_jobs = fetched[:target_limit]
+
+    if not recent_jobs:
+        st.caption(t("No finished jobs yet."))
+        return
+
+    for idx, job in enumerate(recent_jobs):
+        _render_job_row_card(
+            job,
+            scope_prefix="queue_recent",
+            index=idx,
+            time_field="finished_at",
+            show_chemiscope=True,
+        )
+
+    with st.container(horizontal=True, horizontal_alignment="right"):
+        if expanded:
+            if st.button(t("Show latest 5"), icon=":material/expand_less:", key="queue_recent_collapse"):
+                st.session_state[expand_key] = False
+                st.rerun()
+        elif has_more:
+            if st.button(t("Show more (up to 20)"), icon=":material/expand_more:", key="queue_recent_expand"):
+                st.session_state[expand_key] = True
+                st.rerun()
+
+        if st.button(t("Search all in Data"), icon=":material/database:", key="queue_recent_to_data"):
+            st.switch_page("app_pages/data_catalog.py")
 
 
 def refresh_jobs(session_id: str, jobs: list[dict], *, only_job_id: str | None = None) -> dict[str, dict]:

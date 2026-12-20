@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
+from datetime import datetime, timedelta, timezone
 
 import streamlit as st
 
@@ -14,14 +16,19 @@ from app_core.artifact_manager import (
     diagnose_artifact_catalog,
     scan_all_artifacts,
 )
+from app_core.backend_settings import method_display, workflow_display
 from app_core.database import (
     artifact_filter_values,
     artifact_summary,
+    list_recent_jobs,
     search_artifact_records,
 )
 from app_core.session_manager import list_sessions
+from app_ui.badges import method_badge_md, priority_badge_md, status_badge_md, workflow_badges_md
 from app_ui.sidebar import (
     database_page_url,
+    database_selection,
+    open_in_database_page,
     set_database_multi_selection,
 )
 from app_ui.views import format_app_time
@@ -399,11 +406,241 @@ def render_maintenance() -> None:
         st.json(report["issue_counts"])
 
 
+TIME_WINDOW_DAYS = {
+    "24h": 1,
+    "7d": 7,
+    "30d": 30,
+    "All": None,
+}
+
+
+def render_recent_jobs() -> None:
+    current_session_id, _ = database_selection()
+
+    window_options = list(TIME_WINDOW_DAYS)
+    window_key = "data_recent_window"
+    if st.session_state.get(window_key) not in window_options:
+        st.session_state[window_key] = "7d"
+
+    scope_options = [t("All sessions"), t("Selected session")] if current_session_id else [t("All sessions")]
+    scope_key = "data_recent_scope"
+    if st.session_state.get(scope_key) not in scope_options:
+        st.session_state[scope_key] = scope_options[0]
+
+    kind_options = [t("All"), t("Primary only")]
+    kind_key = "data_recent_kind"
+    if st.session_state.get(kind_key) not in kind_options:
+        st.session_state[kind_key] = kind_options[0]
+
+    status_options = ["completed", "running", "queued", "failed", "cancelled"]
+    status_key = "data_recent_statuses"
+    if status_key not in st.session_state:
+        st.session_state[status_key] = ["completed"]
+
+    filter_cols = st.columns([1.3, 1.2, 1.1], vertical_alignment="bottom")
+    with filter_cols[0]:
+        window = (
+            st.segmented_control(
+                t("Period"),
+                window_options,
+                key=window_key,
+            )
+            or "7d"
+        )
+    with filter_cols[1]:
+        scope = (
+            st.segmented_control(
+                t("Scope"),
+                scope_options,
+                key=scope_key,
+            )
+            or scope_options[0]
+        )
+    with filter_cols[2]:
+        kind = (
+            st.segmented_control(
+                t("Job type"),
+                kind_options,
+                key=kind_key,
+            )
+            or kind_options[0]
+        )
+
+    row2 = st.columns([2.2, 1.8, 0.8], vertical_alignment="bottom")
+    with row2[0]:
+        selected_statuses = st.pills(
+            t("Status"),
+            status_options,
+            selection_mode="multi",
+            key=status_key,
+        )
+    with row2[1]:
+        search_text = st.text_input(
+            t("Filter"),
+            placeholder=t("Job ID, note, method, owner, session"),
+            key="data_recent_search",
+        )
+    with row2[2]:
+        limit = st.selectbox(
+            t("Limit"),
+            [50, 100, 200, 500],
+            index=1,
+            key="data_recent_limit",
+        )
+
+    days = TIME_WINDOW_DAYS[window]
+    since_iso = (
+        (datetime.now(timezone.utc) - timedelta(days=days)).replace(microsecond=0).isoformat()
+        if days is not None
+        else ""
+    )
+
+    jobs = list_recent_jobs(
+        session_id=current_session_id if scope == t("Selected session") else "",
+        statuses=selected_statuses or None,
+        since_iso=since_iso,
+        primary_only=(kind == t("Primary only")),
+        text=search_text,
+        order_by="finished",
+        limit=int(limit),
+    )
+
+    if not jobs:
+        st.info(t("No jobs matched the current filters."))
+        return
+
+    table_rows = [
+        {
+            "Updated": format_app_time(
+                item.get("finished_at") or item.get("started_at") or item.get("created_at")
+            ),
+            "Session": str(item.get("session_id") or "-"),
+            "Job ID": str(item.get("job_id") or "-"),
+            "Status": str(item.get("status") or "-"),
+            "Method": method_display(item),
+            "Workflow": workflow_display(item),
+            "Source": str(item.get("source_job_id") or item.get("parent_job_id") or "-"),
+            "Owner": str(item.get("owner_label") or "anonymous"),
+            "Job Note": str(item.get("notes") or ""),
+        }
+        for item in jobs
+    ]
+
+    sig = hashlib.sha1(
+        "|".join(f"{item.get('session_id')}:{item.get('job_id')}" for item in jobs).encode("utf-8")
+    ).hexdigest()[:12]
+    selection = st.dataframe(
+        table_rows,
+        hide_index=True,
+        width="stretch",
+        height=440,
+        on_select="rerun",
+        selection_mode="multi-row",
+        key=f"data_recent_jobs_table_{sig}",
+        column_config={
+            "Workflow": st.column_config.TextColumn(
+                "Workflow",
+                width="small",
+                help="I=Initial Path, T=TSopt, R=IRC, V=Vibration/Thermo, E=Energy Refine; -=off",
+            ),
+            "Job Note": st.column_config.TextColumn("Job Note", width="large"),
+        },
+    )
+
+    selected_indices = [
+        idx
+        for idx in selection.selection.rows
+        if isinstance(idx, int) and 0 <= idx < len(jobs)
+    ]
+    selected_jobs = [jobs[idx] for idx in selected_indices]
+
+    if not selected_jobs:
+        st.caption(
+            tf("Showing {count} jobs. Select one or more rows to open in Results or Chemiscope.", count=len(jobs))
+        )
+        return
+
+    focused = selected_jobs[0]
+    selected_sessions = {str(item.get("session_id") or "") for item in selected_jobs}
+    same_session = len(selected_sessions) == 1
+    target_session_id = str(focused.get("session_id") or "")
+    target_job_ids = [str(item.get("job_id") or "") for item in selected_jobs]
+
+    with st.container(border=True):
+        preview_badges = " ".join(
+            part
+            for part in (
+                status_badge_md(focused.get("status")),
+                priority_badge_md(focused),
+                f"**`{focused.get('job_id')}`**",
+                method_badge_md(method_display(focused)),
+                workflow_badges_md(focused),
+            )
+            if part
+        )
+        st.markdown(preview_badges)
+        if not same_session:
+            st.caption(
+                t("Selected jobs span multiple sessions. Actions below will open the first selected job; pick jobs within one session to compare together.")
+            )
+            open_ids = [str(focused.get("job_id") or "")]
+        else:
+            st.caption(
+                tf("Selected {count} job(s) in session `{session_id}`.", count=len(target_job_ids), session_id=target_session_id)
+            )
+            open_ids = target_job_ids
+
+        with st.container(horizontal=True):
+            if st.button(
+                t("Open in Results"),
+                type="primary",
+                icon=":material/monitoring:",
+                key="data_recent_open_results",
+            ):
+                open_in_database_page("app_pages/results.py", target_session_id, open_ids)
+
+            if st.button(
+                t("Open in Chemiscope"),
+                icon=":material/animation:",
+                key="data_recent_open_chemiscope",
+            ):
+                open_in_database_page("app_pages/chemiscope.py", target_session_id, open_ids)
+
+            results_url = database_page_url(
+                "results",
+                target_session_id,
+                open_ids[0],
+                open_ids if len(open_ids) > 1 else None,
+            )
+            if results_url:
+                st.link_button(
+                    t("Results (new tab)"),
+                    results_url,
+                    icon=":material/open_in_new:",
+                )
+            chemi_url = database_page_url(
+                "chemiscope",
+                target_session_id,
+                open_ids[0],
+                open_ids if len(open_ids) > 1 else None,
+            )
+            if chemi_url:
+                st.link_button(
+                    t("Chemiscope (new tab)"),
+                    chemi_url,
+                    icon=":material/open_in_new:",
+                )
+
+
 st.set_page_config(page_title="MolScout [Data]")
 st.markdown("## :material/database: Data Catalog")
-st.caption(t('Search artifacts across all sessions and check consistency between PostgreSQL catalog entries and the data directory.'))
+st.caption(t("Open recent jobs across sessions, search artifacts, and run storage consistency checks."))
 
-catalog_tab, maintenance_tab = st.tabs([t('Browse'), t('Maintenance / diagnostics')])
+jobs_tab, catalog_tab, maintenance_tab = st.tabs(
+    [t("Recent Jobs"), t("Artifacts"), t("Maintenance / diagnostics")]
+)
+with jobs_tab:
+    render_recent_jobs()
 with catalog_tab:
     render_catalog()
 with maintenance_tab:

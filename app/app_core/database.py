@@ -545,3 +545,97 @@ def search_artifact_records(
     for item in records:
         item["metadata"] = dict(item.get("metadata") or {})
     return records
+
+
+def list_recent_jobs(
+    *,
+    session_id: str = "",
+    statuses: Iterable[str] | None = None,
+    since_iso: str = "",
+    primary_only: bool = False,
+    text: str = "",
+    order_by: str = "finished",
+    limit: int = 50,
+) -> list[dict]:
+    """Return recent job payloads across one or all sessions."""
+    where: list[str] = []
+    params: list[object] = []
+
+    activity_expr = (
+        "COALESCE("
+        "NULLIF(j.payload->>'finished_at', ''), "
+        "NULLIF(j.payload->>'started_at', ''), "
+        "NULLIF(j.payload->>'updated_at', ''), "
+        "NULLIF(j.payload->>'created_at', ''), "
+        "''"
+        ")"
+    )
+    order_expr = (
+        "COALESCE(NULLIF(j.payload->>'created_at', ''), '')"
+        if order_by == "created"
+        else activity_expr
+    )
+
+    if session_id:
+        where.append("j.session_id = %s")
+        params.append(session_id)
+
+    status_list = [str(s) for s in (statuses or ()) if str(s)]
+    if status_list:
+        where.append("COALESCE(j.payload->>'status', '') = ANY(%s)")
+        params.append(status_list)
+
+    if since_iso:
+        where.append(f"{activity_expr} >= %s")
+        params.append(str(since_iso))
+
+    if primary_only:
+        where.append(
+            "COALESCE(j.payload->>'source_job_id', '') = '' "
+            "AND COALESCE(j.payload->>'workflow', '') NOT IN "
+            "('Single-point Evaluation', 'Energy Refinement', 'Figure refresh only')"
+        )
+
+    if text.strip():
+        pattern = f"%{text.strip()}%"
+        where.append(
+            """
+            (
+                j.session_id ILIKE %s OR
+                j.job_id ILIKE %s OR
+                COALESCE(j.payload->>'name', '') ILIKE %s OR
+                COALESCE(j.payload->>'workflow', '') ILIKE %s OR
+                COALESCE(j.payload->>'method', '') ILIKE %s OR
+                COALESCE(j.payload->>'notes', '') ILIKE %s OR
+                COALESCE(j.payload->>'owner_label', '') ILIKE %s OR
+                COALESCE(s.payload->>'owner_label', '') ILIKE %s
+            )
+            """
+        )
+        params.extend([pattern] * 8)
+
+    where_sql = f"WHERE {' AND '.join(where)}" if where else ""
+    params.append(max(1, min(int(limit), 1000)))
+
+    query = f"""
+        SELECT j.payload, COALESCE(s.payload->>'owner_label', '')
+        FROM jobs j
+        JOIN sessions s ON s.session_id = j.session_id
+        {where_sql}
+        ORDER BY {order_expr} DESC, j.job_id DESC
+        LIMIT %s
+    """
+
+    ensure_database()
+    with _connect() as connection:
+        with connection.cursor() as cursor:
+            cursor.execute(query, params)
+            rows = cursor.fetchall()
+
+    results: list[dict] = []
+    for payload, session_owner in rows:
+        item = dict(payload)
+        if not item.get("owner_label") and session_owner:
+            item["owner_label"] = str(session_owner)
+        results.append(item)
+    return results
