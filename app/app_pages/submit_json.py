@@ -36,6 +36,7 @@ from app_core.session_manager import (
 )
 from app_ui.i18n import t
 from app_ui.sidebar import get_selected_session
+from app_ui.colab_ui import render_colab_submit_banner
 from app_ui.views import (
     copy_source_file,
     ensure_worker_running,
@@ -202,6 +203,7 @@ def load_pyscf_source(
 
 st.set_page_config(page_title="MolScout [Submit JSON]")
 st.markdown("## :material/data_object: Submit (JSON)")
+render_colab_submit_banner()
 st.caption(t("Load a MolScout JSON configuration, attach its input structures, and submit a new job."))
 st.caption(t("Use this page when detailed or reusable settings are easier to preserve as JSON than to rebuild in the GUI."))
 

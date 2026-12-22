@@ -20,6 +20,12 @@ def run_app(language: str = "en") -> None:
         render_session_sidebar,
     )
     from app_ui.views import ensure_worker_running, inject_css
+    from app_ui.colab_ui import (
+        clear_colab_export_target,
+        render_colab_sidebar,
+        sync_colab_context_for_run,
+        sync_colab_on_page_load,
+    )
 
     ensure_app_dirs()
     ensure_database()
@@ -40,6 +46,9 @@ def run_app(language: str = "en") -> None:
         position="top",
     )
 
+    sync_colab_context_for_run()
+    if page.title in {"Queue", "Results", "Chemiscope", "Data"}:
+        sync_colab_on_page_load()
     database_pages = {"Results", "Chemiscope", "Data"}
     database_mode = page.title in database_pages
 
@@ -57,9 +66,13 @@ def run_app(language: str = "en") -> None:
             sessions=database_sessions,
         )
 
+    render_colab_sidebar()
     if database_mode:
         render_database_sidebar(database_sessions)
     else:
         render_queue_sidebar()
 
-    page.run()
+    try:
+        page.run()
+    finally:
+        clear_colab_export_target()

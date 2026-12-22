@@ -21,6 +21,8 @@ STATUS_BADGES = {
     "completed": ":green-badge[:material/check_circle: Completed]",
     "running": ":blue-badge[:material/play_circle: Running]",
     "queued": ":gray-badge[:material/schedule: Queued]",
+    "colab_pending": ":violet-badge[:material/cloud_upload: Colab Pending]",
+    "colab_running": ":blue-badge[:material/cloud_sync: Colab Running]",
     "cancel_requested": ":orange-badge[:material/hourglass_top: Stopping]",
     "cancelled": ":gray-badge[:material/cancel: Cancelled]",
     "failed": ":red-badge[:material/error: Failed]",

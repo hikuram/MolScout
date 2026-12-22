@@ -13,6 +13,7 @@ from app_core.utils import tail_text
 from app_ui.i18n import t
 from app_ui.log_viewer import render_log_viewer
 from app_ui.sidebar import get_selected_session
+from app_ui.colab_ui import render_colab_queue_panel
 from app_ui.views import (
     render_queue_panel,
     render_recent_finished_panel,
@@ -27,6 +28,7 @@ session = get_selected_session()
 selected_session_id = str(session["session_id"]) if session else ""
 
 render_queue_panel()
+render_colab_queue_panel(selected_session_id)
 
 st.divider()
 render_recent_finished_panel(selected_session_id)

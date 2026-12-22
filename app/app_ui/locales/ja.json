@@ -412,5 +412,10 @@
   "Recorded TS or a unique interior energy maximum. Use the preview to check automatic assignments.": "記録済みのTSを優先し、記録がなければ経路内でエネルギーが最大の1点を使います。自動判定結果はプレビューで確認できます。",
   "Unverified IRC junctions. Connecting lines are disabled in Chemiscope.": "未確認の接続点があるため、Chemiscopeでの点の連結を無効にしました。",
   "The highest retained energy differs from the source TS. Check the profile before interpreting barriers.": "保存フレーム中のエネルギー最大点が元のTS位置と異なります。障壁を解釈する前にプロファイルを確認してください。",
-  "HyFF-Mol-Pro v1.5 · vacuum · FP32": "HyFF-Mol-Pro v1.5 · 真空中 · FP32"
+  "HyFF-Mol-Pro v1.5 · vacuum · FP32": "HyFF-Mol-Pro v1.5 · 真空中 · FP32",
+  "Colab sync mode": "Colab連携モード",
+  "Colab sync folder": "Colab同期フォルダ",
+  ":material/sync: Sync Colab now": ":material/sync: 今すぐColab結果を同期",
+  "No pending or running Colab jobs in this session.": "このセッションにColab待機・実行中のジョブはありません。",
+  "Job already picked up by Colab.": "すでにColab側で実行が開始されています。"
 }

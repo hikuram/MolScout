@@ -42,6 +42,7 @@ services:
       MOLSCOUT_CANCEL_GRACE_SECONDS: ${MOLSCOUT_CANCEL_GRACE_SECONDS:-15}
       MOLSCOUT_DISK_MAX_USED_PCT: ${MOLSCOUT_DISK_MAX_USED_PCT:-90}
       MOLSCOUT_DISK_MIN_FREE_GB: ${MOLSCOUT_DISK_MIN_FREE_GB:-5}
+      MOLSCOUT_COLAB_DIR: /opt/MolScout/colab_sync
     ports:
       - "8501:8501"
     deploy:
@@ -53,6 +54,7 @@ services:
               capabilities: [gpu]
     volumes:
       - ./data:/opt/MolScout/data
+      - ${MOLSCOUT_COLAB_DIR:-./colab_sync}:/opt/MolScout/colab_sync
       #- ./app/.streamlit/:/opt/MolScout/app/.streamlit
       #- /etc/certificate:/etc/certificate
     command: ["streamlit", "run", "/opt/MolScout/app/streamlit_app.py"]

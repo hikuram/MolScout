@@ -24,6 +24,11 @@ def enqueue_job(job: dict) -> dict:
 
 def enqueue_jobs(jobs: list[dict]) -> dict:
     """Publish a group of independently staged jobs in one queue mutation."""
+    from .colab_bridge import export_jobs_to_colab, get_colab_export_target
+    colab_target = get_colab_export_target()
+    if colab_target:
+        export_jobs_to_colab(jobs, colab_target)
+        return read_queue_state()
     def mutator(state: dict):
         keys = [queue_key(job["session_id"], job["job_id"]) for job in jobs]
         if len(set(keys)) != len(keys) or state.get("running_job_id") in keys:

@@ -10,6 +10,7 @@ from app_ui.submit_inputs import activate_followup, change_warning
 
 from app_ui.views import render_concat_submission, render_job_submission, section_switch
 from app_ui.sidebar import get_selected_session
+from app_ui.colab_ui import render_colab_submit_banner
 
 
 st.set_page_config(page_title="MolScout [Submit]")
@@ -20,6 +21,7 @@ session = get_selected_session()
 if not session:
     st.info(t('Create a session from the sidebar.'))
     st.stop()
+render_colab_submit_banner()
 
 if render_cross_submit(session):
     st.stop()
