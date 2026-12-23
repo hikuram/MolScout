@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Safely wire the Colab Drive sync bridge into an existing MolScout repository.
+"""Safely wire the 3-mode Colab Drive sync bridge into a MolScout repository.
 
 Usage (from the MolScout repository root):
     python3 scripts/apply_colab_bridge.py --dry-run
@@ -18,42 +18,88 @@ from pathlib import Path
 
 JA_ADDITIONS = {
     "Colab sync mode": "Colab連携モード",
+    "Colab-only mode": "Colab専用モード",
+    "Colab sync mode ON": "Colab連携モード ON",
     "Colab sync folder": "Colab同期フォルダ",
+    "Sync folder": "同期フォルダ",
+    "Sync Colab now": "今すぐColab結果を同期",
     ":material/sync: Sync Colab now": ":material/sync: 今すぐColab結果を同期",
+    "Colab-only GUI container (local GPU worker disabled)": "Colab専用GUIコンテナ（ローカルGPUワーカー無効）",
+    "Colab sync mode currently supports OrbMol and PySCF/GPU4PySCF. Switch Method or turn off Colab sync mode.": "Colab連携モードは現在 OrbMol と PySCF/GPU4PySCF に対応しています。Methodを変更するかColab連携モードをOFFにしてください。",
+    "Workflow badges: I = Initial Path, T = TSopt, R = IRC, V = Vib/Thermo, E = Energy Refine.": "ワークフロー: I = 初期経路, T = TS最適化, R = IRC, V = 振動/熱化学, E = エネルギー精密化",
+    "Updated": "更新時刻",
+    "Finished": "完了時刻",
     "No pending or running Colab jobs in this session.": "このセッションにColab待機・実行中のジョブはありません。",
     "Job already picked up by Colab.": "すでにColab側で実行が開始されています。",
 }
 
 
-def patch_compose(text: str) -> str:
-    if "MOLSCOUT_COLAB_DIR" in text:
+def patch_dockerfile(text: str) -> str:
+    if "MOLSCOUT_COLAB_MODE" in text:
         return text
-    out = text
-    if "MOLSCOUT_DISK_MIN_FREE_GB:" in out:
-        out = re.sub(
-            r"(^[ \t]*MOLSCOUT_DISK_MIN_FREE_GB:[^\n]*\n)",
-            r"\1      MOLSCOUT_COLAB_DIR: /opt/MolScout/colab_sync\n",
-            out,
-            count=1,
-            flags=re.MULTILINE,
+    anchor = "ARG INSTALL_LEGACY_MLIP=1\n"
+    if anchor in text:
+        insertion = (
+            anchor
+            + "# Colab backend integration mode baked into the image: optional | off | only\n"
+            + "ARG MOLSCOUT_COLAB_MODE=optional\n"
+            + "ENV MOLSCOUT_COLAB_MODE=${MOLSCOUT_COLAB_MODE}\n"
         )
-    else:
-        out = re.sub(
-            r"(^[ \t]*MOLSCOUT_EXECUTION_MODE:[^\n]*\n)",
-            r"\1      MOLSCOUT_COLAB_DIR: /opt/MolScout/colab_sync\n",
-            out,
-            count=1,
-            flags=re.MULTILINE,
-        )
-    out = re.sub(
-        r"(^[ \t]*- \./data:/opt/MolScout/data[^\n]*\n)",
-        r"\1      - ${MOLSCOUT_COLAB_DIR:-./colab_sync}:/opt/MolScout/colab_sync\n",
-        out,
+        return text.replace(anchor, insertion, 1)
+    # Fallback: add before CMD
+    return re.sub(
+        r"(^CMD )",
+        "ARG MOLSCOUT_COLAB_MODE=optional\nENV MOLSCOUT_COLAB_MODE=${MOLSCOUT_COLAB_MODE}\n\\1",
+        text,
         count=1,
         flags=re.MULTILINE,
     )
+
+
+def patch_compose(text: str) -> str:
+    out = text
+    # 1. Build arg MOLSCOUT_COLAB_MODE
+    if "MOLSCOUT_COLAB_MODE" not in out:
+        out = re.sub(
+            r"(^[ \t]*- INSTALL_LEGACY_MLIP=[^\n]*\n)",
+            r"\1        - MOLSCOUT_COLAB_MODE=${MOLSCOUT_COLAB_MODE:-optional}\n",
+            out,
+            count=1,
+            flags=re.MULTILINE,
+        )
+        # Environment variable MOLSCOUT_COLAB_MODE
+        if "MOLSCOUT_COLAB_DIR:" in out:
+            out = re.sub(
+                r"(^[ \t]*MOLSCOUT_COLAB_DIR:[^\n]*\n)",
+                r"      MOLSCOUT_COLAB_MODE: ${MOLSCOUT_COLAB_MODE:-optional}\n\1",
+                out,
+                count=1,
+                flags=re.MULTILINE,
+            )
+        else:
+            out = re.sub(
+                r"(^[ \t]*MOLSCOUT_DISK_MIN_FREE_GB:[^\n]*\n)",
+                r"\1      MOLSCOUT_COLAB_MODE: ${MOLSCOUT_COLAB_MODE:-optional}\n",
+                out,
+                count=1,
+                flags=re.MULTILINE,
+            )
+    # 2. MOLSCOUT_COLAB_DIR env + mount (if not already applied by v1)
     if "MOLSCOUT_COLAB_DIR" not in out:
-        raise RuntimeError("Could not locate molscout service anchors in compose.yaml")
+        out = re.sub(
+            r"(^[ \t]*MOLSCOUT_COLAB_MODE:[^\n]*\n)",
+            r"\1      MOLSCOUT_COLAB_DIR: /opt/MolScout/colab_sync\n",
+            out,
+            count=1,
+            flags=re.MULTILINE,
+        )
+        out = re.sub(
+            r"(^[ \t]*- \./data:/opt/MolScout/data[^\n]*\n)",
+            r"\1      - ${MOLSCOUT_COLAB_DIR:-./colab_sync}:/opt/MolScout/colab_sync\n",
+            out,
+            count=1,
+            flags=re.MULTILINE,
+        )
     return out
 
 
@@ -148,27 +194,6 @@ def patch_app_main(text: str) -> str:
     return out
 
 
-def patch_queue_page(text: str) -> str:
-    if "render_colab_queue_panel" in text:
-        return text
-    out = text
-    m_imp = re.search(r"^from app_ui\.sidebar import .*\n", out, flags=re.MULTILINE)
-    if not m_imp:
-        raise RuntimeError("Could not locate sidebar import in app/app_pages/queue.py")
-    out = out[: m_imp.end()] + "from app_ui.colab_ui import render_colab_queue_panel\n" + out[m_imp.end() :]
-
-    m_panel = re.search(r"^([ \t]*)render_queue_panel\(\)\n", out, flags=re.MULTILINE)
-    if not m_panel:
-        raise RuntimeError("Could not locate render_queue_panel() in app/app_pages/queue.py")
-    indent = m_panel.group(1)
-    out = (
-        out[: m_panel.end()]
-        + f"{indent}render_colab_queue_panel(selected_session_id)\n"
-        + out[m_panel.end() :]
-    )
-    return out
-
-
 def patch_submit_page(text: str) -> str:
     if "render_colab_submit_banner" in text:
         return text
@@ -177,7 +202,6 @@ def patch_submit_page(text: str) -> str:
     if not m_imp:
         raise RuntimeError("Could not locate sidebar import in app/app_pages/submit.py")
     out = out[: m_imp.end()] + "from app_ui.colab_ui import render_colab_submit_banner\n" + out[m_imp.end() :]
-
     m_stop = re.search(r"^([ \t]*)st\.stop\(\)\n", out, flags=re.MULTILINE)
     if not m_stop:
         raise RuntimeError("Could not locate session guard st.stop() in app/app_pages/submit.py")
@@ -193,7 +217,6 @@ def patch_submit_json_page(text: str) -> str:
     if not m_imp:
         raise RuntimeError("Could not locate sidebar import in app/app_pages/submit_json.py")
     out = out[: m_imp.end()] + "from app_ui.colab_ui import render_colab_submit_banner\n" + out[m_imp.end() :]
-
     m_title = re.search(r'^([ \t]*)st\.markdown\("## :material/data_object: Submit \(JSON\)"\)\n', out, flags=re.MULTILINE)
     if not m_title:
         raise RuntimeError("Could not locate page header in app/app_pages/submit_json.py")
@@ -215,11 +238,11 @@ def patch_ja_locale(text: str) -> str:
 
 
 TARGETS = [
+    ("Dockerfile", patch_dockerfile, True),
     ("compose.yaml", patch_compose, True),
     ("app/app_ui/badges.py", patch_badges, True),
     ("app/app_core/queue_manager.py", patch_queue_manager, True),
     ("app/app_main.py", patch_app_main, True),
-    ("app/app_pages/queue.py", patch_queue_page, True),
     ("app/app_pages/submit.py", patch_submit_page, True),
     ("app/app_pages/submit_json.py", patch_submit_json_page, True),
     ("app/app_ui/locales/ja.json", patch_ja_locale, False),
@@ -237,6 +260,7 @@ def main() -> int:
     required_new = [
         repo / "app/app_core/colab_bridge.py",
         repo / "app/app_ui/colab_ui.py",
+        repo / "app/app_ui/job_tables.py",
     ]
     missing_new = [p for p in required_new if not p.is_file()]
     if missing_new:
@@ -245,7 +269,7 @@ def main() -> int:
             print(f"  missing: {p}", file=sys.stderr)
         return 1
 
-    backup_root = repo / ".colab_bridge_backup"
+    backup_root = repo / ".colab_bridge_backup_v2"
     changed_count = 0
 
     for rel, patcher, required in TARGETS:

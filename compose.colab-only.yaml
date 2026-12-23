@@ -1,0 +1,56 @@
+# Lightweight Compose stack for Colab-only execution (no local GPU or dispatcher required).
+# Usage:
+#   export MOLSCOUT_COLAB_DIR="/path/to/GoogleDrive/MolScout_Colab"
+#   docker compose -f compose.colab-only.yaml up -d --build
+#   # or: podman compose -f compose.colab-only.yaml up -d --build
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    container_name: molscout_postgres
+    restart: always
+    environment:
+      TZ: Asia/Tokyo
+      POSTGRES_DB: ${POSTGRES_DB:-molscout}
+      POSTGRES_USER: ${POSTGRES_USER:-molscout}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-molscout}
+    volumes:
+      - molscout_postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-molscout} -d ${POSTGRES_DB:-molscout}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  molscout:
+    image: molscout-colab-ui:local
+    build:
+      context: .
+      dockerfile: Dockerfile.colab-ui
+    container_name: molscout_app
+    init: true
+    restart: always
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      TZ: Asia/Tokyo
+      PGHOST: postgres
+      PGPORT: 5432
+      PGDATABASE: ${POSTGRES_DB:-molscout}
+      PGUSER: ${POSTGRES_USER:-molscout}
+      PGPASSWORD: ${POSTGRES_PASSWORD:-molscout}
+      MOLSCOUT_EXECUTION_MODE: colab
+      MOLSCOUT_COLAB_MODE: only
+      MOLSCOUT_COLAB_DIR: /opt/MolScout/colab_sync
+      MOLSCOUT_DISK_MAX_USED_PCT: ${MOLSCOUT_DISK_MAX_USED_PCT:-90}
+      MOLSCOUT_DISK_MIN_FREE_GB: ${MOLSCOUT_DISK_MIN_FREE_GB:-5}
+    ports:
+      - "8501:8501"
+    volumes:
+      - ./data:/opt/MolScout/data
+      - ${MOLSCOUT_COLAB_DIR:-./colab_sync}:/opt/MolScout/colab_sync
+    command: ["streamlit", "run", "/opt/MolScout/app/streamlit_app.py", "--server.address=0.0.0.0"]
+
+volumes:
+  molscout_postgres:

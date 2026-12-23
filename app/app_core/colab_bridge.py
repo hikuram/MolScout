@@ -1,4 +1,10 @@
-"""Google Drive folder-based Colab execution bridge (no Streamlit dependency)."""
+"""Google Drive folder-based Colab execution bridge (no Streamlit dependency).
+
+Supports three container build/runtime modes controlled by MOLSCOUT_COLAB_MODE:
+  - "off"      : Colab integration completely disabled (local-only).
+  - "optional" : User can toggle Colab sync mode per browser session (default).
+  - "only"     : Colab-only lightweight GUI container (no local worker/GPU).
+"""
 from __future__ import annotations
 
 from contextvars import ContextVar
@@ -21,6 +27,7 @@ COLAB_LOCK_FILE = LOCK_DIR / "colab_sync.lock"
 COLAB_ACTIVE_STATUSES = {"colab_pending", "colab_running"}
 COLAB_TERMINAL_STATUSES = {"completed", "failed", "cancelled", "deleted"}
 COLAB_SUPPORTED_WORKERS = {"orbmol", "main", "legacy"}
+COLAB_SUPPORTED_UI_METHODS = ("orbmol", "pyscf", "pyscf_high")
 COLAB_EXPORT_SKIP_NAMES = {
     "run_output",
     "stdout.log",
@@ -38,6 +45,23 @@ COLAB_IMPORT_FILES = (
     "refinement_launch.json",
 )
 
+_MODE_ALIASES = {
+    "off": "off",
+    "none": "off",
+    "disabled": "off",
+    "false": "off",
+    "0": "off",
+    "optional": "optional",
+    "hybrid": "optional",
+    "toggle": "optional",
+    "on": "optional",
+    "true": "optional",
+    "1": "optional",
+    "only": "only",
+    "colab-only": "only",
+    "colab_only": "only",
+}
+
 # Per-execution-context hook used by queue_manager.enqueue_jobs().
 # Never persisted to PostgreSQL; set only for the current Streamlit rerun.
 _COLAB_EXPORT_TARGET: ContextVar[str | None] = ContextVar(
@@ -45,15 +69,42 @@ _COLAB_EXPORT_TARGET: ContextVar[str | None] = ContextVar(
 )
 
 
+def colab_mode() -> str:
+    """Return the active Colab integration mode: 'off', 'optional', or 'only'."""
+    raw = os.environ.get("MOLSCOUT_COLAB_MODE", "optional").strip().lower()
+    return _MODE_ALIASES.get(raw, "optional")
+
+
+def colab_feature_enabled() -> bool:
+    """Return True when Colab integration is compiled/configured ('optional' or 'only')."""
+    return colab_mode() in {"optional", "only"}
+
+
+def is_colab_only_mode() -> bool:
+    """Return True when running in the lightweight Colab-only container."""
+    return colab_mode() == "only"
+
+
 def set_colab_export_target(sync_dir: str | Path | None) -> None:
     """Enable or disable Colab export redirection for the current execution context."""
+    if colab_mode() == "off":
+        _COLAB_EXPORT_TARGET.set(None)
+        return
     text = str(sync_dir).strip() if sync_dir is not None else ""
     _COLAB_EXPORT_TARGET.set(text or None)
 
 
 def get_colab_export_target() -> str | None:
     """Return the active Colab sync directory for this rerun, or None when OFF."""
-    return _COLAB_EXPORT_TARGET.get()
+    mode = colab_mode()
+    if mode == "off":
+        return None
+    target = _COLAB_EXPORT_TARGET.get()
+    if target:
+        return target
+    if mode == "only":
+        return default_sync_dir()
+    return None
 
 
 def clear_colab_export_target() -> None:
@@ -93,7 +144,6 @@ def _rmtree_retry(path: Path, *, attempts: int = 5, delay: float = 0.25) -> bool
         except OSError:
             if attempt + 1 < attempts:
                 time.sleep(delay * (attempt + 1))
-    # Final fallback: remove files bottom-up and try rmdir
     for root, dirs, files in os.walk(path, topdown=False):
         for fname in files:
             try:
@@ -217,7 +267,7 @@ def export_job_to_colab(job: dict[str, Any], sync_dir: str | Path) -> dict[str, 
         }
         atomic_json(staging_dir / COLAB_META_FILE, meta)
         staging_dir.rename(pending_target)
-        # Write the readiness marker last so Drive sync sees complete files first.
+        # Write readiness marker last so Drive sync sees complete files first.
         atomic_json(
             pending_target / COLAB_READY_MARKER,
             {
@@ -296,7 +346,6 @@ def _bundle_identity(bundle_dir: Path) -> tuple[str, str, str]:
     job_id = str(req.get("job_id") or meta.get("job_id") or "")
     request_id = str(req.get("request_id") or meta.get("request_id") or "")
     if (not session_id or not job_id) and "__" in bundle_dir.name:
-        # Fallback for partially deleted Drive folders whose JSONs were already removed.
         parts = bundle_dir.name.split("__", 1)
         session_id = session_id or parts[0]
         job_id = job_id or parts[1]
@@ -312,7 +361,6 @@ def _copy_colab_outputs_to_job(bundle_dir: Path, job_root: Path) -> None:
         src = bundle_dir / filename
         if src.is_file():
             shutil.copy2(src, job_root / filename)
-    # Keep request under a non-dispatcher filename for provenance only.
     req_src = bundle_dir / REQUEST
     if req_src.is_file():
         shutil.copy2(req_src, job_root / "colab_execution_request.json")
@@ -377,17 +425,13 @@ def _stage_and_export_automatic_cross(
 
 
 def _is_empty_or_metadata_free_dir(path: Path) -> bool:
-    """Return True if a running/ folder has no identity or status files left."""
     try:
         entries = [p for p in path.iterdir() if not p.name.startswith(".")]
     except OSError:
         return False
     if not entries:
         return True
-    has_identity = any(
-        (path / name).is_file() for name in (REQUEST, COLAB_META_FILE, STATUS)
-    )
-    return not has_identity
+    return not any((path / name).is_file() for name in (REQUEST, COLAB_META_FILE, STATUS))
 
 
 def sync_colab_results(
@@ -396,13 +440,7 @@ def sync_colab_results(
     session_id: str | None = None,
     delete_after_import: bool = True,
 ) -> dict[str, list[Any]]:
-    """Sync running status and import finished/failed Colab bundles into local data & DB.
-
-    Bundles in done/ or failed/ are imported only when COLAB_READY.json is present
-    and deleted from Drive only after local copy, output organization, DB save,
-    and artifact indexing succeed. Any matching or terminal stale directories left
-    in running/ by Google Drive sync races are also cleaned up.
-    """
+    """Sync running status, import finished/failed bundles, and clean stale running/ ghosts."""
     dirs = ensure_sync_dirs(sync_dir)
     summary: dict[str, list[Any]] = {
         "running": [],
@@ -415,8 +453,7 @@ def sync_colab_results(
     }
 
     with locked_file(COLAB_LOCK_FILE):
-        # 1. Import completed or failed bundles FIRST so terminal DB states are
-        #    up to date before reconciling running/.
+        # 1. Import completed/failed bundles first so terminal DB states are current.
         for stage_name in ("done", "failed"):
             for bundle_dir in _visible_bundle_dirs(dirs[stage_name]):
                 if not (bundle_dir / COLAB_READY_MARKER).is_file():
@@ -454,7 +491,6 @@ def sync_colab_results(
                     if child:
                         summary["auto_exported"].append(f"{sid}/{child['job_id']}")
 
-                    # Delete Drive done/failed bundle AND any leftover running/ ghost.
                     if delete_after_import:
                         _rmtree_retry(bundle_dir)
                         stale_running = dirs["running"] / bundle_dir.name
@@ -467,8 +503,7 @@ def sync_colab_results(
                 except Exception as exc:
                     summary["errors"].append(f"{sid}/{jid}: {type(exc).__name__}: {exc}")
 
-        # 2. Reconcile running/: clean stale ghosts for terminal/empty folders,
-        #    and reflect live status + stdout.log for genuinely active jobs.
+        # 2. Reconcile running/: clean stale ghosts & reflect active running status.
         for bundle_dir in _visible_bundle_dirs(dirs["running"]):
             sid, jid, _ = _bundle_identity(bundle_dir)
             if session_id and sid and sid != session_id:
@@ -486,8 +521,6 @@ def sync_colab_results(
             if not job:
                 continue
 
-            # If DB already recorded a terminal state (e.g. Drive resurrected a deleted
-            # running/ folder after done/ was imported), remove the stale running/ copy.
             if job.get("status") in COLAB_TERMINAL_STATUSES:
                 if delete_after_import and _rmtree_retry(bundle_dir):
                     summary["cleaned_running"].append(bundle_dir.name)

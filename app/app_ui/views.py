@@ -742,6 +742,9 @@ div[data-testid="stNumberInput"] label {{
 
 
 def ensure_worker_running() -> None:
+    from app_core.colab_bridge import is_colab_only_mode
+    if is_colab_only_mode():
+        return
     if worker_is_running():
         return
     cmd = [sys.executable, "-m", "app_core.queue_worker"]
@@ -1746,7 +1749,14 @@ def render_method_live_controls(
     custom_key = f"{prefix}_custom"
     orbmol_key = f"{prefix}_orbmol_version"
     alpb_key = f"{prefix}_alpb_solvent"
-    ui_method_options = [m for m in METHOD_OPTIONS if m != "orbmol+alpb"]
+    from app_core.colab_bridge import COLAB_SUPPORTED_UI_METHODS, is_colab_only_mode
+    from app_ui.colab_ui import is_colab_mode as _colab_active
+    if is_colab_only_mode():
+        ui_method_options = [*COLAB_SUPPORTED_UI_METHODS, "custom"]
+        if st.session_state.get(method_key) not in ui_method_options:
+            st.session_state[method_key] = "orbmol"
+    else:
+        ui_method_options = [m for m in METHOD_OPTIONS if m != "orbmol+alpb"]
     alpb_options = ["None", *ALPB_TO_SMD_SOLVENT]
     alpb_labels = {
         "ch2cl2": "ch2cl2 (dichloromethane)",
@@ -1842,6 +1852,11 @@ def render_method_live_controls(
             st.caption("PET-OMol Primary: vacuum, neutral singlets, conservative forces, FP64 (experimental).")
         if method == "orbmol":
             st.caption("OrbMol calculations use an independent Worker. DFT refinement runs in the main environment after the Worker stops.")
+        if _colab_active() and method not in COLAB_SUPPORTED_UI_METHODS and not is_colab_only_mode():
+            st.warning(
+                t("Colab sync mode currently supports OrbMol and PySCF/GPU4PySCF. Switch Method or turn off Colab sync mode."),
+                icon=":material/cloud_off:",
+            )
     return method, str(orbmol_version), str(alpb_solvent), is_orbmol and alpb_solvent != "None"
 
 
@@ -2528,6 +2543,22 @@ def render_queue_status_card(queue_state_label: str, queued_count: int, running_
 
 @st.fragment(run_every=AUTO_REFRESH_SECONDS)
 def sidebar_monitor_fragment() -> None:
+    from app_core.colab_bridge import is_colab_only_mode
+    if is_colab_only_mode():
+        snapshot = system_snapshot()
+        disk = snapshot["disk"]
+        storage_admission = snapshot.get("storage_admission", {})
+        st.markdown("## :material/monitoring: Monitor")
+        st.caption(t("Colab-only GUI container (local GPU worker disabled)"))
+        disk_used = disk.get("used_gb")
+        disk_total = disk.get("total_gb")
+        disk_free = disk.get("free_gb")
+        disk_pct = disk.get("used_pct")
+        if all(isinstance(value, (int, float)) for value in (disk_used, disk_total, disk_free, disk_pct)):
+            st.caption(f"Disk: {disk_used:.1f}/{disk_total:.1f} GB | {disk_pct:.0f}% used | {disk_free:.1f} GB free")
+        if not storage_admission.get("allowed", True):
+            st.warning(f"Storage protection is active: {storage_admission.get('reason', 'storage status unavailable')}")
+        return
     snapshot = system_snapshot()
     queue = queue_snapshot()
     queued_count = sum(item["status"] == "queued" for item in queue["jobs"])
@@ -2743,18 +2774,50 @@ def _render_job_row_card(
                     )
 
 
+def _active_colab_jobs() -> list[dict]:
+    from app_core.colab_bridge import COLAB_ACTIVE_STATUSES, colab_feature_enabled
+    if not colab_feature_enabled():
+        return []
+    active: list[dict] = []
+    for session in list_sessions():
+        for job in list_jobs(session["session_id"]):
+            if job.get("status") in COLAB_ACTIVE_STATUSES:
+                active.append(job)
+    active.sort(
+        key=lambda j: (
+            0 if j.get("status") == "colab_running" else 1,
+            str(j.get("colab_exported_at") or j.get("created_at") or ""),
+        )
+    )
+    return active
+
+
 def render_queue_panel() -> None:
+    from app_core.colab_bridge import is_colab_only_mode
+    from app_ui.job_tables import render_compact_job_table
+
     cols = st.columns([3, 1], vertical_alignment="center")
     cols[0].markdown("## :material/lan: Shared queue")
     with cols[1]:
         if st.button(t(':material/refresh: Refresh view'), width="stretch"):
             st.rerun()
 
-    state = sync_queue_state()
     queue_jobs: list[dict] = []
-    for item in state["jobs"]:
-        job = get_job(item["session_id"], item["job_id"])
-        if job:
+    seen_keys: set[tuple[str, str]] = set()
+    if not is_colab_only_mode():
+        state = sync_queue_state()
+        for item in state["jobs"]:
+            job = get_job(item["session_id"], item["job_id"])
+            if job:
+                key = (str(job["session_id"]), str(job["job_id"]))
+                if key not in seen_keys:
+                    seen_keys.add(key)
+                    queue_jobs.append(job)
+
+    for job in _active_colab_jobs():
+        key = (str(job["session_id"]), str(job["job_id"]))
+        if key not in seen_keys:
+            seen_keys.add(key)
             queue_jobs.append(job)
 
     if not queue_jobs:
@@ -2762,20 +2825,23 @@ def render_queue_panel() -> None:
         return
 
     st.caption(
-        t("Workflow badges: I = Initial Path, T = TSopt, R = IRC, V = Vib/Thermo, E = Energy Refine (gray = off).")
+        t("Workflow badges: I = Initial Path, T = TSopt, R = IRC, V = Vib/Thermo, E = Energy Refine.")
     )
-    for idx, job in enumerate(queue_jobs):
-        _render_job_row_card(
-            job,
-            scope_prefix="queue_active",
-            index=idx,
-            time_field="started_at" if job.get("status") == "running" else "created_at",
-            show_chemiscope=False,
-        )
+    render_compact_job_table(
+        queue_jobs,
+        table_key="shared_queue_table",
+        time_field="started_at",
+        time_label=t("Updated"),
+        alt="Shared active calculation queue with status, method, workflow stages, and Results links.",
+        format_time=format_app_time,
+        show_owner=True,
+        show_chemiscope=False,
+    )
 
 
 def render_recent_finished_panel(selected_session_id: str = "") -> None:
     from app_core.database import list_recent_jobs
+    from app_ui.job_tables import render_compact_job_table
 
     header_cols = st.columns([2.2, 1.8], vertical_alignment="center")
     header_cols[0].markdown("### :material/history: " + t("Recently finished"))
@@ -2813,14 +2879,16 @@ def render_recent_finished_panel(selected_session_id: str = "") -> None:
         st.caption(t("No finished jobs yet."))
         return
 
-    for idx, job in enumerate(recent_jobs):
-        _render_job_row_card(
-            job,
-            scope_prefix="queue_recent",
-            index=idx,
-            time_field="finished_at",
-            show_chemiscope=True,
-        )
+    render_compact_job_table(
+        recent_jobs,
+        table_key="recent_finished_table",
+        time_field="finished_at",
+        time_label=t("Finished"),
+        alt="Recently finished calculation jobs with status, method, workflow stages, and Results or Chemiscope links.",
+        format_time=format_app_time,
+        show_owner=False,
+        show_chemiscope=True,
+    )
 
     with st.container(horizontal=True, horizontal_alignment="right"):
         if expanded:

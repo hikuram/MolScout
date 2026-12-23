@@ -1,0 +1,45 @@
+# Lightweight MolScout GUI-only image for Colab backend execution.
+# Omits NGC PyTorch, CUDA toolkits, PySCF/GPU4PySCF, and all local MLIP weights.
+FROM python:3.12-slim-bookworm
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONUNBUFFERED=1 \
+    MPLBACKEND=Agg \
+    PYTHONPATH="/opt/MolScout/app:/opt/MolScout/core" \
+    MOLSCOUT_EXECUTION_MODE=colab \
+    MOLSCOUT_COLAB_MODE=only \
+    MOLSCOUT_COLAB_DIR=/opt/MolScout/colab_sync
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    fontconfig \
+    && rm -rf /var/lib/apt/lists/*
+
+# GUI, PostgreSQL metadata, structure I/O, Chemiscope, and figure refresh only.
+RUN python3 -m pip install --no-cache-dir \
+    "streamlit>=1.60.0" \
+    "chemiscope[streamlit]" \
+    "psycopg[binary,pool]>=3.2" \
+    "ase>=3.28.0" \
+    "numpy>=2.1.0" \
+    "pandas>=2.2.0" \
+    "scipy>=1.14.0" \
+    "matplotlib>=3.10.0" \
+    "seaborn>=0.13.2" \
+    "pillow>=11.0.0" \
+    "rmsd>=1.6.5"
+
+WORKDIR /opt/MolScout
+COPY app /opt/MolScout/app
+COPY core /opt/MolScout/core
+COPY scripts /opt/MolScout/scripts
+
+# Fallback font for matplotlib figure refresh when Arial is absent.
+RUN if [ -f /opt/MolScout/core/example.mplstyle ]; then \
+      sed -i 's/^font\.sans-serif : Arial$/font.sans-serif : Arial, DejaVu Sans/' /opt/MolScout/core/example.mplstyle; \
+    fi \
+    && fc-cache -f \
+    && python3 -c "import matplotlib.pyplot"
+
+EXPOSE 8501
+CMD ["streamlit", "run", "/opt/MolScout/app/streamlit_app.py", "--server.address=0.0.0.0"]
