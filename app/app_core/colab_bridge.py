@@ -4,6 +4,7 @@ from __future__ import annotations
 from contextvars import ContextVar
 import os
 import shutil
+import time
 import uuid
 from pathlib import Path
 from typing import Any
@@ -18,6 +19,7 @@ COLAB_READY_MARKER = "COLAB_READY.json"
 COLAB_META_FILE = "colab_meta.json"
 COLAB_LOCK_FILE = LOCK_DIR / "colab_sync.lock"
 COLAB_ACTIVE_STATUSES = {"colab_pending", "colab_running"}
+COLAB_TERMINAL_STATUSES = {"completed", "failed", "cancelled", "deleted"}
 COLAB_SUPPORTED_WORKERS = {"orbmol", "main", "legacy"}
 COLAB_EXPORT_SKIP_NAMES = {
     "run_output",
@@ -76,6 +78,38 @@ def queue_dirs(sync_dir: str | Path) -> dict[str, Path]:
         "done": queue_root / "done",
         "failed": queue_root / "failed",
     }
+
+
+def _rmtree_retry(path: Path, *, attempts: int = 5, delay: float = 0.25) -> bool:
+    """Remove a directory tree with retries for Google Drive sync locks / FUSE races."""
+    if not path.exists():
+        return True
+    for attempt in range(attempts):
+        try:
+            shutil.rmtree(path)
+            return True
+        except FileNotFoundError:
+            return True
+        except OSError:
+            if attempt + 1 < attempts:
+                time.sleep(delay * (attempt + 1))
+    # Final fallback: remove files bottom-up and try rmdir
+    for root, dirs, files in os.walk(path, topdown=False):
+        for fname in files:
+            try:
+                (Path(root) / fname).unlink(missing_ok=True)
+            except OSError:
+                pass
+        for dname in dirs:
+            try:
+                (Path(root) / dname).rmdir()
+            except OSError:
+                pass
+    try:
+        path.rmdir()
+    except OSError:
+        return not path.exists()
+    return True
 
 
 def ensure_sync_dirs(sync_dir: str | Path) -> dict[str, Path]:
@@ -195,7 +229,7 @@ def export_job_to_colab(job: dict[str, Any], sync_dir: str | Path) -> dict[str, 
             },
         )
     except Exception:
-        shutil.rmtree(staging_dir, ignore_errors=True)
+        _rmtree_retry(staging_dir)
         raise
 
     stdout_log = Path(job["stdout_log"])
@@ -241,7 +275,7 @@ def cancel_colab_pending(job: dict[str, Any], sync_dir: str | Path) -> bool:
     pending_target = dirs["pending"] / name
     if not pending_target.exists():
         return False
-    shutil.rmtree(pending_target)
+    _rmtree_retry(pending_target)
     updated = dict(job)
     updated.update(
         status="cancelled",
@@ -261,6 +295,11 @@ def _bundle_identity(bundle_dir: Path) -> tuple[str, str, str]:
     session_id = str(req.get("session_id") or meta.get("session_id") or "")
     job_id = str(req.get("job_id") or meta.get("job_id") or "")
     request_id = str(req.get("request_id") or meta.get("request_id") or "")
+    if (not session_id or not job_id) and "__" in bundle_dir.name:
+        # Fallback for partially deleted Drive folders whose JSONs were already removed.
+        parts = bundle_dir.name.split("__", 1)
+        session_id = session_id or parts[0]
+        job_id = job_id or parts[1]
     return session_id, job_id, request_id
 
 
@@ -337,6 +376,20 @@ def _stage_and_export_automatic_cross(
     return None
 
 
+def _is_empty_or_metadata_free_dir(path: Path) -> bool:
+    """Return True if a running/ folder has no identity or status files left."""
+    try:
+        entries = [p for p in path.iterdir() if not p.name.startswith(".")]
+    except OSError:
+        return False
+    if not entries:
+        return True
+    has_identity = any(
+        (path / name).is_file() for name in (REQUEST, COLAB_META_FILE, STATUS)
+    )
+    return not has_identity
+
+
 def sync_colab_results(
     sync_dir: str | Path,
     *,
@@ -347,51 +400,23 @@ def sync_colab_results(
 
     Bundles in done/ or failed/ are imported only when COLAB_READY.json is present
     and deleted from Drive only after local copy, output organization, DB save,
-    and artifact indexing succeed.
+    and artifact indexing succeed. Any matching or terminal stale directories left
+    in running/ by Google Drive sync races are also cleaned up.
     """
     dirs = ensure_sync_dirs(sync_dir)
     summary: dict[str, list[Any]] = {
         "running": [],
         "imported": [],
         "auto_exported": [],
+        "cleaned_running": [],
         "in_progress": [],
         "orphaned": [],
         "errors": [],
     }
 
     with locked_file(COLAB_LOCK_FILE):
-        for bundle_dir in _visible_bundle_dirs(dirs["running"]):
-            sid, jid, _ = _bundle_identity(bundle_dir)
-            if not sid or not jid:
-                continue
-            if session_id and sid != session_id:
-                continue
-            job = get_job(sid, jid)
-            if not job:
-                continue
-            if job.get("status") in COLAB_ACTIVE_STATUSES:
-                status_payload = read_json(bundle_dir / STATUS)
-                changed = job.get("status") != "colab_running"
-                job["status"] = "colab_running"
-                job["execution_mode"] = "colab"
-                if not job.get("started_at"):
-                    job["started_at"] = status_payload.get("updated_at") or now_iso()
-                    changed = True
-                stage_msg = status_payload.get("stage") or "primary"
-                msg = f"Running on Colab ({stage_msg})."
-                if job.get("status_message") != msg:
-                    job["status_message"] = msg
-                    changed = True
-                src_log = bundle_dir / "stdout.log"
-                if src_log.is_file():
-                    try:
-                        shutil.copy2(src_log, Path(job["stdout_log"]))
-                    except OSError:
-                        pass
-                if changed:
-                    save_job(job)
-                summary["running"].append(f"{sid}/{jid}")
-
+        # 1. Import completed or failed bundles FIRST so terminal DB states are
+        #    up to date before reconciling running/.
         for stage_name in ("done", "failed"):
             for bundle_dir in _visible_bundle_dirs(dirs[stage_name]):
                 if not (bundle_dir / COLAB_READY_MARKER).is_file():
@@ -429,13 +454,66 @@ def sync_colab_results(
                     if child:
                         summary["auto_exported"].append(f"{sid}/{child['job_id']}")
 
+                    # Delete Drive done/failed bundle AND any leftover running/ ghost.
                     if delete_after_import:
-                        shutil.rmtree(bundle_dir)
+                        _rmtree_retry(bundle_dir)
+                        stale_running = dirs["running"] / bundle_dir.name
+                        if stale_running.exists() and _rmtree_retry(stale_running):
+                            summary["cleaned_running"].append(bundle_dir.name)
 
                     summary["imported"].append(
                         {"session_id": sid, "job_id": jid, "status": finalized["status"]}
                     )
                 except Exception as exc:
                     summary["errors"].append(f"{sid}/{jid}: {type(exc).__name__}: {exc}")
+
+        # 2. Reconcile running/: clean stale ghosts for terminal/empty folders,
+        #    and reflect live status + stdout.log for genuinely active jobs.
+        for bundle_dir in _visible_bundle_dirs(dirs["running"]):
+            sid, jid, _ = _bundle_identity(bundle_dir)
+            if session_id and sid and sid != session_id:
+                continue
+
+            if _is_empty_or_metadata_free_dir(bundle_dir):
+                if delete_after_import and _rmtree_retry(bundle_dir):
+                    summary["cleaned_running"].append(bundle_dir.name)
+                continue
+
+            if not sid or not jid:
+                continue
+
+            job = get_job(sid, jid)
+            if not job:
+                continue
+
+            # If DB already recorded a terminal state (e.g. Drive resurrected a deleted
+            # running/ folder after done/ was imported), remove the stale running/ copy.
+            if job.get("status") in COLAB_TERMINAL_STATUSES:
+                if delete_after_import and _rmtree_retry(bundle_dir):
+                    summary["cleaned_running"].append(bundle_dir.name)
+                continue
+
+            if job.get("status") in COLAB_ACTIVE_STATUSES:
+                status_payload = read_json(bundle_dir / STATUS)
+                changed = job.get("status") != "colab_running"
+                job["status"] = "colab_running"
+                job["execution_mode"] = "colab"
+                if not job.get("started_at"):
+                    job["started_at"] = status_payload.get("updated_at") or now_iso()
+                    changed = True
+                stage_msg = status_payload.get("stage") or "primary"
+                msg = f"Running on Colab ({stage_msg})."
+                if job.get("status_message") != msg:
+                    job["status_message"] = msg
+                    changed = True
+                src_log = bundle_dir / "stdout.log"
+                if src_log.is_file():
+                    try:
+                        shutil.copy2(src_log, Path(job["stdout_log"]))
+                    except OSError:
+                        pass
+                if changed:
+                    save_job(job)
+                summary["running"].append(f"{sid}/{jid}")
 
     return summary

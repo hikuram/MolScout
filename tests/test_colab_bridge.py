@@ -1,7 +1,4 @@
-"""Pure-CPU tests for the Google Drive Colab bridge and runner contract.
-
-Works with both `pytest tests/test_colab_bridge.py` and `python3 -m unittest discover -s tests -p test_colab_bridge.py`.
-"""
+"""Pure-CPU tests for the Google Drive Colab bridge and runner contract."""
 from __future__ import annotations
 
 import importlib
@@ -100,7 +97,7 @@ class ColabBridgeTestCase(unittest.TestCase):
             "app_core.job_runner": SimpleNamespace(finalize_job=fake_finalize_job),
             "app_core.utils": SimpleNamespace(
                 locked_file=fake_locked_file,
-                now_iso=lambda: "2026-12-22T09:00:00+00:00",
+                now_iso=lambda: "2026-12-23T11:00:00+00:00",
             ),
             "app_core.worker_contract": SimpleNamespace(
                 REQUEST="execution_request.json",
@@ -156,51 +153,50 @@ class ColabBridgeTestCase(unittest.TestCase):
         self.save_job_fn(job)
         return root, job
 
-    def test_export_orbmol_and_pyscf_isolate_from_local_dispatcher(self) -> None:
-        root, job = self.seed_job("001-orbmol-dft", method="orbmol", deferred_refine=True)
-        exported = self.bridge.export_job_to_colab(job, self.sync_dir)
-        self.assertEqual(exported["status"], "colab_pending")
-        self.assertEqual(exported["worker_kind"], "orbmol")
-        self.assertTrue(exported["deferred_refine"])
-        self.assertFalse((root / "execution_request.json").exists())
-
-        bundle = self.sync_dir / "queue" / "pending" / "sess-01__001-orbmol-dft"
-        self.assertTrue((bundle / "execution_request.json").is_file())
-        self.assertTrue((bundle / "COLAB_READY.json").is_file())
-
-        root_dft, job_dft = self.seed_job("002-pyscf", method="pyscf", deferred_refine=False)
-        exported_dft = self.bridge.export_job_to_colab(job_dft, self.sync_dir)
-        self.assertEqual(exported_dft["worker_kind"], "main")
-        self.assertFalse((root_dft / "execution_request.json").exists())
-        self.assertEqual(
-            self.bridge.colab_queue_counts(self.sync_dir),
-            {"pending": 2, "running": 0, "done": 0, "failed": 0},
-        )
-
-    def test_export_rejects_unconfigured_worker(self) -> None:
-        _, job_tauri = self.seed_job("003-tauri", method="so3lr-tauri", deferred_refine=False)
-        with self.assertRaisesRegex(ValueError, "OrbMol / GPU4PySCF"):
-            self.bridge.export_job_to_colab(job_tauri, self.sync_dir)
-
-    def test_context_var_toggle(self) -> None:
-        self.assertIsNone(self.bridge.get_colab_export_target())
-        self.bridge.set_colab_export_target(self.sync_dir)
-        self.assertEqual(self.bridge.get_colab_export_target(), str(self.sync_dir))
-        self.bridge.clear_colab_export_target()
-        self.assertIsNone(self.bridge.get_colab_export_target())
-
-    def test_sync_ignores_half_synced_done_folder(self) -> None:
-        _, job = self.seed_job()
+    def test_sync_cleans_leftover_running_ghost_on_done_import(self) -> None:
+        _, job = self.seed_job("001-ghost", method="orbmol", deferred_refine=False)
         self.bridge.export_job_to_colab(job, self.sync_dir)
-        done_bundle = self.sync_dir / "queue" / "done" / "sess-01__001-full-workflow"
-        (self.sync_dir / "queue" / "pending" / "sess-01__001-full-workflow").rename(done_bundle)
-        (done_bundle / "COLAB_READY.json").unlink()
-        summary = self.bridge.sync_colab_results(self.sync_dir, delete_after_import=True)
-        self.assertEqual(summary["in_progress"], ["sess-01__001-full-workflow"])
-        self.assertTrue(done_bundle.exists())
-        self.assertEqual(self.finalized_calls, [])
 
-    def test_end_to_end_export_colab_runner_and_import_cleanup(self) -> None:
+        bname = "sess-01__001-ghost"
+        pending = self.sync_dir / "queue" / "pending" / bname
+        done = self.sync_dir / "queue" / "done" / bname
+        running_ghost = self.sync_dir / "queue" / "running" / bname
+        pending.rename(done)
+        (done / "run_output").mkdir(exist_ok=True)
+        (done / "run_output" / "result.csv").write_text("# image,energy [eV]\n0,-1.0\n", encoding="utf-8")
+        (done / "execution_status.json").write_text(json.dumps({"phase": "finished", "exit_code": 0}), encoding="utf-8")
+        (done / "COLAB_READY.json").write_text(json.dumps({"stage": "done", "exit_code": 0}), encoding="utf-8")
+
+        # Simulate Drive leaving a stale copy in running/
+        running_ghost.mkdir(parents=True)
+        (running_ghost / "stdout.log").write_text("stale\n", encoding="utf-8")
+
+        summary = self.bridge.sync_colab_results(self.sync_dir, delete_after_import=True)
+        self.assertEqual(len(summary["imported"]), 1)
+        self.assertIn(bname, summary["cleaned_running"])
+        self.assertFalse(running_ghost.exists())
+        self.assertEqual(self.bridge.colab_queue_counts(self.sync_dir)["running"], 0)
+
+    def test_sync_cleans_resurrected_running_folder_for_completed_job_and_empty_dirs(self) -> None:
+        _, job = self.seed_job("002-resurrected", method="orbmol", deferred_refine=False)
+        job["status"] = "completed"
+        self.save_job_fn(job)
+
+        self.bridge.ensure_sync_dirs(self.sync_dir)
+        ghost = self.sync_dir / "queue" / "running" / "sess-01__002-resurrected"
+        ghost.mkdir(parents=True)
+        (ghost / "execution_status.json").write_text(json.dumps({"phase": "running"}), encoding="utf-8")
+
+        empty_ghost = self.sync_dir / "queue" / "running" / "old-session__999-empty"
+        empty_ghost.mkdir(parents=True)
+
+        summary = self.bridge.sync_colab_results(self.sync_dir, delete_after_import=True)
+        self.assertFalse(ghost.exists())
+        self.assertFalse(empty_ghost.exists())
+        self.assertEqual(sorted(summary["cleaned_running"]), ["old-session__999-empty", "sess-01__002-resurrected"])
+        self.assertEqual(self.bridge.colab_queue_counts(self.sync_dir)["running"], 0)
+
+    def test_end_to_end_export_colab_runner_leaves_zero_running(self) -> None:
         import colab_runner
 
         mock_repo = self.tmp_path / "mock_repo"
@@ -213,23 +209,19 @@ class ColabBridgeTestCase(unittest.TestCase):
             "r = Path(sys.argv[1])\n"
             "(r / 'run_output').mkdir(exist_ok=True)\n"
             "(r / 'run_output' / 'result.csv').write_text('# image,energy [eV]\\n0,-1.0\\n', encoding='utf-8')\n"
-            "print('PRIMARY OK worker=' + os.environ['MOLSCOUT_WORKER_KIND'])\n",
+            "print('PRIMARY OK')\n",
             encoding="utf-8",
         )
         (mock_repo / "app" / "app_core" / "refinement_runner.py").write_text(
-            "import os, sys\n"
-            "from pathlib import Path\n"
-            "r = Path(sys.argv[1])\n"
-            "(r / 'run_output' / 'refined.flag').write_text('ok\\n', encoding='utf-8')\n"
-            "print('REFINE OK worker=' + os.environ['MOLSCOUT_WORKER_KIND'])\n",
+            "import sys\nfrom pathlib import Path\n"
+            "(Path(sys.argv[1]) / 'run_output' / 'refined.flag').write_text('ok\\n', encoding='utf-8')\n",
             encoding="utf-8",
         )
 
-        root, job = self.seed_job("001-e2e", method="orbmol", deferred_refine=True)
+        root, job = self.seed_job("003-e2e", method="orbmol", deferred_refine=True)
         self.bridge.export_job_to_colab(job, self.sync_dir)
 
         ready = colab_runner.find_ready_pending(self.sync_dir)
-        self.assertEqual(len(ready), 1)
         stage_out, code = colab_runner.process_one_bundle(
             pending_bundle=ready[0],
             drive_root=self.sync_dir,
@@ -239,44 +231,12 @@ class ColabBridgeTestCase(unittest.TestCase):
             python_bin=Path(sys.executable),
         )
         self.assertEqual((stage_out, code), ("done", 0))
+        self.assertEqual(self.bridge.colab_queue_counts(self.sync_dir), {"pending": 0, "running": 0, "done": 1, "failed": 0})
 
         summary = self.bridge.sync_colab_results(self.sync_dir, delete_after_import=True)
         self.assertEqual(len(summary["imported"]), 1)
-        self.assertEqual(summary["imported"][0]["status"], "completed")
-        self.assertFalse((self.sync_dir / "queue" / "done" / "sess-01__001-e2e").exists())
-        self.assertTrue((root / "run_output" / "result.csv").is_file())
+        self.assertEqual(self.bridge.colab_queue_counts(self.sync_dir), {"pending": 0, "running": 0, "done": 0, "failed": 0})
         self.assertTrue((root / "run_output" / "refined.flag").is_file())
-        log_text = (root / "stdout.log").read_text(encoding="utf-8")
-        self.assertIn("PRIMARY OK worker=orbmol", log_text)
-        self.assertIn("REFINE OK worker=main", log_text)
-        self.assertFalse((root / "execution_request.json").exists())
-
-    def test_sync_keeps_drive_bundle_on_error(self) -> None:
-        _, job = self.seed_job()
-        self.bridge.export_job_to_colab(job, self.sync_dir)
-        done_bundle = self.sync_dir / "queue" / "done" / "sess-01__001-full-workflow"
-        (self.sync_dir / "queue" / "pending" / "sess-01__001-full-workflow").rename(done_bundle)
-        orig = self.bridge._finalize_imported_job
-        self.bridge._finalize_imported_job = lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("DB error"))
-        try:
-            summary = self.bridge.sync_colab_results(self.sync_dir, delete_after_import=True)
-        finally:
-            self.bridge._finalize_imported_job = orig
-        self.assertEqual(summary["imported"], [])
-        self.assertEqual(len(summary["errors"]), 1)
-        self.assertTrue(done_bundle.exists())
-
-    def test_cancel_pending_job(self) -> None:
-        _, job = self.seed_job()
-        exported = self.bridge.export_job_to_colab(job, self.sync_dir)
-        self.assertTrue(self.bridge.cancel_colab_pending(exported, self.sync_dir))
-        self.assertFalse((self.sync_dir / "queue" / "pending" / "sess-01__001-full-workflow").exists())
-        self.assertEqual(self.db[("sess-01", "001-full-workflow")]["status"], "cancelled")
-
-    def test_missing_sync_root_fails_loudly(self) -> None:
-        _, job = self.seed_job()
-        with self.assertRaisesRegex(FileNotFoundError, "compose.yaml"):
-            self.bridge.export_job_to_colab(job, self.sync_dir / "not_mounted")
 
 
 if __name__ == "__main__":

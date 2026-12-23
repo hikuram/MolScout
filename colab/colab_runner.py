@@ -17,6 +17,7 @@ from pathlib import Path
 
 REQUEST = "execution_request.json"
 STATUS = "execution_status.json"
+META_FILE = "colab_meta.json"
 READY_MARKER = "COLAB_READY.json"
 SUPPORTED_WORKERS = {"orbmol", "main", "legacy"}
 
@@ -37,6 +38,43 @@ def read_json(path: Path) -> dict:
         return json.loads(path.read_text(encoding="utf-8"))
     except (FileNotFoundError, json.JSONDecodeError):
         return {}
+
+
+def rmtree_with_retry(path: Path, *, attempts: int = 6, delay: float = 1.0) -> bool:
+    """Reliably delete a Google Drive FUSE directory, retrying transient EBUSY/ENOTEMPTY."""
+    if not path.exists():
+        return True
+    last_exc: Exception | None = None
+    for attempt in range(attempts):
+        try:
+            shutil.rmtree(path)
+            return True
+        except FileNotFoundError:
+            return True
+        except OSError as exc:
+            last_exc = exc
+            # Remove individual files first so Drive FUSE sees an empty dir
+            for root, dirs, files in os.walk(path, topdown=False):
+                for fname in files:
+                    try:
+                        (Path(root) / fname).unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                for dname in dirs:
+                    try:
+                        (Path(root) / dname).rmdir()
+                    except OSError:
+                        pass
+            try:
+                path.rmdir()
+                return True
+            except FileNotFoundError:
+                return True
+            except OSError as exc2:
+                last_exc = exc2
+            time.sleep(delay * (attempt + 1))
+    print(f"[Colab][Warn] Could not fully delete {path}: {last_exc}", flush=True)
+    return not path.exists()
 
 
 def build_worker_env(
@@ -105,7 +143,9 @@ def run_stage_subprocess(
         while True:
             ret = proc.poll()
             now = time.monotonic()
-            if ret is not None or (now - last_push) >= heartbeat_sec:
+            # Only push heartbeat while still running so we don't write to running_dir
+            # right before deleting it at job completion (avoids Drive FUSE races).
+            if ret is None and (now - last_push) >= heartbeat_sec:
                 write_json_atomic(
                     running_dir / STATUS,
                     {
@@ -142,15 +182,22 @@ def process_one_bundle(
     for d in (queue_root / "running", queue_root / "done", queue_root / "failed", work_root):
         d.mkdir(parents=True, exist_ok=True)
 
-    if running_dir.exists():
-        shutil.rmtree(running_dir)
-    shutil.move(str(pending_bundle), str(running_dir))
-    (running_dir / READY_MARKER).unlink(missing_ok=True)
-
+    # Copy bundle to fast local SSD first, then create a lightweight running/ status dir
+    # (only metadata + heartbeat/log) instead of moving heavy input trees on Drive FUSE.
     work_dir = work_root / pending_bundle.name
     if work_dir.exists():
         shutil.rmtree(work_dir)
-    shutil.copytree(running_dir, work_dir)
+    shutil.copytree(pending_bundle, work_dir)
+    (work_dir / READY_MARKER).unlink(missing_ok=True)
+
+    if running_dir.exists():
+        rmtree_with_retry(running_dir)
+    running_dir.mkdir(parents=True, exist_ok=True)
+    for meta_name in (REQUEST, META_FILE):
+        src_meta = work_dir / meta_name
+        if src_meta.is_file():
+            shutil.copy2(src_meta, running_dir / meta_name)
+    rmtree_with_retry(pending_bundle)
 
     req = read_json(work_dir / REQUEST)
     worker = str(req.get("worker") or "")
@@ -158,6 +205,17 @@ def process_one_bundle(
     deferred = bool(req.get("deferred_refine"))
     stdout_log = work_dir / "stdout.log"
     py = python_bin or (env_dir / "bin" / "python")
+
+    write_json_atomic(
+        running_dir / STATUS,
+        {
+            "schema_version": 1,
+            "request_id": rid,
+            "phase": "running",
+            "stage": "primary",
+            "updated_at": now_iso(),
+        },
+    )
 
     error_msg = ""
     exit_code = 1
@@ -230,10 +288,10 @@ def process_one_bundle(
 
     dest = done_dir if exit_code == 0 else failed_dir
     if dest.exists():
-        shutil.rmtree(dest)
+        rmtree_with_retry(dest)
     staging_dest = dest.parent / f".uploading_{dest.name}"
     if staging_dest.exists():
-        shutil.rmtree(staging_dest)
+        rmtree_with_retry(staging_dest)
 
     shutil.copytree(work_dir, staging_dest)
     staging_dest.rename(dest)
@@ -249,7 +307,7 @@ def process_one_bundle(
         },
     )
 
-    shutil.rmtree(running_dir, ignore_errors=True)
+    rmtree_with_retry(running_dir)
     shutil.rmtree(work_dir, ignore_errors=True)
     print(f"[Colab] Completed {pending_bundle.name} -> {dest.parent.name}/ (exit={exit_code})", flush=True)
     return dest.parent.name, exit_code
