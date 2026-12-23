@@ -1506,27 +1506,66 @@ def classify_vibration_modes(raw_vib_energies, is_ts, img_name):
 # Run vibrations and thermodynamics
 @stage("vibrations")
 def vib_img(xyz_name, is_ts=None):
+    from vib_eckart import (
+        analyze_ase_vibrations,
+        can_analyze_ase_vibrations,
+        log_eckart_diagnostics,
+        write_vib_summary,
+    )
+
     img = read(xyz_name)
     img_name = os.path.splitext(xyz_name)[0]
     img.info["charge"] = g.CHARGE
     img.info["spin"] = g.MULT
     img.calc = make_calculator(g.CALC_TYPE, img, img_name)
-    #forces = img.get_forces()
     electronic_energy = img.get_potential_energy()
+    eq_forces = None
+    if callable(getattr(img, "get_forces", None)):
+        try:
+            eq_forces = np.asarray(img.get_forces(), dtype=float)
+        except Exception as exc:
+            log("Warn", f"{img_name}: Could not read equilibrium forces for diagnostics: {exc}")
     vib = Vibrations(img, name=f"{img_name}_vib_temp")
     try:
         vib.run()
-        vib.summary(log=img_name+'_vibsummary.txt')
-        log("I/O", f"Wrote {img_name}_vibsummary.txt")
-        vib.get_frequencies()
-        #generate_vibration_xyz(atoms, vib, 0, steps, scale, vib_filename)
-        for mode in range(0, 3):
-            vib_filename = f"{img_name}_vib_{mode}.xyz"
-            generate_vibration_xyz(img, vib, mode, output=vib_filename)
-        g.SUGGESTIONS.append(f"ase gui {g.CURRENT_DIR}/{img_name}_vib_*.xyz")
+        eckart_analysis = None
+        geom_type = None
+        sym_num = None
+        if can_analyze_ase_vibrations(img, vib):
+            geom_type, sym_num, _ = get_symmetry_info(img, tol=1e-3)
+            eckart_analysis = analyze_ase_vibrations(
+                img,
+                vib,
+                geometry=geom_type,
+                fixed_atoms=list(getattr(g, "FIXED_ATOMS", []) or []),
+                forces=eq_forces,
+            )
+            geom_type = eckart_analysis.geometry
+            write_vib_summary(img_name + '_vibsummary.txt', eckart_analysis)
+            log("I/O", f"Wrote {img_name}_vibsummary.txt")
+            log_eckart_diagnostics(
+                eckart_analysis,
+                img_name,
+                is_ts=is_ts,
+                opt_fmax=getattr(g, "OPT_FMAX", 0.01),
+                tsopt_fmax=getattr(g, "TSOPT_FMAX", 4e-4),
+                log_fn=log,
+            )
+            mode_source = eckart_analysis
+            n_anim = min(3, len(eckart_analysis.modes_cart))
+            raw_vib_energies = list(eckart_analysis.energies_eV)
+        else:
+            vib.summary(log=img_name+'_vibsummary.txt')
+            log("I/O", f"Wrote {img_name}_vibsummary.txt")
+            vib.get_frequencies()
+            mode_source = vib
+            n_anim = 3
+            raw_vib_energies = list(vib.get_energies()) # Units: eV
 
-        # Ideal-gas limit
-        raw_vib_energies = list(vib.get_energies()) # Units: eV
+        for mode in range(0, n_anim):
+            vib_filename = f"{img_name}_vib_{mode}.xyz"
+            generate_vibration_xyz(img, mode_source, mode, output=vib_filename)
+        g.SUGGESTIONS.append(f"ase gui {g.CURRENT_DIR}/{img_name}_vib_*.xyz")
 
         # --- Explicit mode selection before thermochemistry ---
 
@@ -1536,15 +1575,21 @@ def vib_img(xyz_name, is_ts=None):
         is_ts, ts_mode_index = mode_selection
 
         # Convert all non-TS modes to positive magnitudes.
+        # When Eckart projection was applied, every mode in raw_vib_energies is
+        # already an internal mode (no near-zero TR modes remain to filter out).
+        projected = bool(eckart_analysis is not None and eckart_analysis.projected)
         vib_energies_all = []
         for idx, e in enumerate(raw_vib_energies):
             if is_ts and ts_mode_index is not None and idx == ts_mode_index:
                 continue
             magnitude_eV = abs(e)
-            if magnitude_eV > 1e-10:
+            if projected:
+                vib_energies_all.append(max(magnitude_eV, 1e-10))
+            elif magnitude_eV > 1e-10:
                 vib_energies_all.append(magnitude_eV)
 
-        geom_type, sym_num, _ = get_symmetry_info(img, tol=1e-3)
+        if geom_type is None or sym_num is None:
+            geom_type, sym_num, _ = get_symmetry_info(img, tol=1e-3)
 
         natoms = len(img)
         if geom_type == "nonlinear":
@@ -1552,7 +1597,7 @@ def vib_img(xyz_name, is_ts=None):
         elif geom_type == "linear":
             n_external = 5
         elif geom_type == "monatomic":
-            n_external = 0
+            n_external = 3 if projected else 0
         else:
             raise ValueError(f"Unsupported geometry: {geom_type}")
 
@@ -1575,9 +1620,10 @@ def vib_img(xyz_name, is_ts=None):
 
         n_below_100 = sum(e < 100.0 * units.invcm for e in vib_energies)
         min_freq = min(vib_energies) / units.invcm if vib_energies else 0.0
+        mode_origin = "eckart_internal" if projected else "raw"
         log(
             "Thermo",
-            f"Mode selection: raw={len(raw_vib_energies)}, selected={len(vib_energies)}, "
+            f"Mode selection ({mode_origin}): input={len(raw_vib_energies)}, selected={len(vib_energies)}, "
             f"expected={expected_modes}, is_ts={is_ts}, min={min_freq:.1f} cm^-1, "
             f"below_100cm-1={n_below_100}"
         )
