@@ -1525,7 +1525,20 @@ def vib_img(xyz_name, is_ts=None):
             eq_forces = np.asarray(img.get_forces(), dtype=float)
         except Exception as exc:
             log("Warn", f"{img_name}: Could not read equilibrium forces for diagnostics: {exc}")
-    vib = Vibrations(img, name=f"{img_name}_vib_temp")
+    fixed = set(getattr(g, "FIXED_ATOMS", []) or [])
+    for constraint in getattr(img, "constraints", []):
+        if isinstance(constraint, FixAtoms):
+            fixed.update(constraint.get_indices())
+    if fixed:
+        mobile = [i for i in range(len(img)) if i not in fixed]
+        if not mobile:
+            log("Warn", f"{img_name}: All atoms are fixed. Skipping vibrations and thermochemistry.")
+            img.calc = None
+            return [None] * 6, g.EV_TO_KCAL_MOL * electronic_energy, None
+        vib = Vibrations(img, indices=mobile, name=f"{img_name}_vib_temp")
+        log("Vib", f"{img_name}: Partial Hessian for {len(mobile)} of {len(img)} atoms.")
+    else:
+        vib = Vibrations(img, name=f"{img_name}_vib_temp")
     try:
         vib.run()
         eckart_analysis = None
@@ -1537,7 +1550,7 @@ def vib_img(xyz_name, is_ts=None):
                 img,
                 vib,
                 geometry=geom_type,
-                fixed_atoms=list(getattr(g, "FIXED_ATOMS", []) or []),
+                fixed_atoms=sorted(fixed),
                 forces=eq_forces,
             )
             geom_type = eckart_analysis.geometry
@@ -1566,6 +1579,13 @@ def vib_img(xyz_name, is_ts=None):
             vib_filename = f"{img_name}_vib_{mode}.xyz"
             generate_vibration_xyz(img, mode_source, mode, output=vib_filename)
         g.SUGGESTIONS.append(f"ase gui {g.CURRENT_DIR}/{img_name}_vib_*.xyz")
+
+        # Free-molecule translation/rotation and ideal-gas corrections are
+        # undefined for this partial Hessian. Keep spectra and electronic energy.
+        if fixed or (eckart_analysis is not None and not eckart_analysis.projected):
+            log("Warn", f"{img_name}: Skipping free-molecule TS classification and thermochemistry "
+                "for constrained, periodic or partial vibrations.")
+            return [None] * 6, g.EV_TO_KCAL_MOL * electronic_energy, None
 
         # --- Explicit mode selection before thermochemistry ---
 

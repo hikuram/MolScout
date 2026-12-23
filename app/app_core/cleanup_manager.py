@@ -29,7 +29,7 @@ def cleanup_expired_sessions(retention_days: int = SESSION_RETENTION_DAYS) -> di
         if not session_is_expired(session, retention_days):
             continue
         jobs = list_jobs(session["session_id"])
-        if any(job["status"] == "running" for job in jobs):
+        if any(job["status"] in {"running", "cancel_requested", "colab_pending", "colab_running"} for job in jobs):
             continue
         for job in jobs:
             remove_from_queue(session["session_id"], job["job_id"])

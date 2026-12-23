@@ -8,7 +8,6 @@ import importlib.metadata
 import importlib.util
 import json
 import math
-import os
 import re
 import shutil
 import subprocess
@@ -21,6 +20,8 @@ import pandas as pd
 import streamlit as st
 
 from app_ui.i18n import t, tf
+from app_ui.colab_ui import evaluation_models, independent_workers, is_colab_mode
+from app_core.colab_bridge import COLAB_SUPPORTED_UI_METHODS, is_colab_only_mode, validate_colab_method
 from app_ui.log_viewer import render_log_viewer
 from app_ui.chain_controls import chain_controls, preview_chain
 from app_core.irc_jobs import prepare_chain
@@ -742,7 +743,6 @@ div[data-testid="stNumberInput"] label {{
 
 
 def ensure_worker_running() -> None:
-    from app_core.colab_bridge import is_colab_only_mode
     if is_colab_only_mode():
         return
     if worker_is_running():
@@ -1749,11 +1749,12 @@ def render_method_live_controls(
     custom_key = f"{prefix}_custom"
     orbmol_key = f"{prefix}_orbmol_version"
     alpb_key = f"{prefix}_alpb_solvent"
-    from app_core.colab_bridge import COLAB_SUPPORTED_UI_METHODS, is_colab_only_mode
-    from app_ui.colab_ui import is_colab_mode as _colab_active
-    if is_colab_only_mode():
-        ui_method_options = [*COLAB_SUPPORTED_UI_METHODS, "custom"]
+    if is_colab_mode():
+        ui_method_options = list(COLAB_SUPPORTED_UI_METHODS)
         if st.session_state.get(method_key) not in ui_method_options:
+            previous = st.session_state.get(method_key)
+            if previous:
+                st.caption(f"{previous} is unavailable on Colab. Check the selected method before submitting.")
             st.session_state[method_key] = "orbmol"
     else:
         ui_method_options = [m for m in METHOD_OPTIONS if m != "orbmol+alpb"]
@@ -1852,11 +1853,6 @@ def render_method_live_controls(
             st.caption("PET-OMol Primary: vacuum, neutral singlets, conservative forces, FP64 (experimental).")
         if method == "orbmol":
             st.caption("OrbMol calculations use an independent Worker. DFT refinement runs in the main environment after the Worker stops.")
-        if _colab_active() and method not in COLAB_SUPPORTED_UI_METHODS and not is_colab_only_mode():
-            st.warning(
-                t("Colab sync mode currently supports OrbMol and PySCF/GPU4PySCF. Switch Method or turn off Colab sync mode."),
-                icon=":material/cloud_off:",
-            )
     return method, str(orbmol_version), str(alpb_solvent), is_orbmol and alpb_solvent != "None"
 
 
@@ -2137,8 +2133,7 @@ def render_cross_backend_settings(
         return dict(CROSS_BACKEND_UI_DEFAULTS)
 
     if cross_worker:
-        from app_core.additional_settings import MODELS
-        options = ["none", *[m for m in MODELS if not m.startswith("pyscf")]]
+        options = ["none", *[m for m in evaluation_models() if not m.startswith("pyscf")]]
         model_key = f"{prefix}_cross_model"
         if st.session_state.get(model_key, "none") not in options:
             st.session_state[model_key] = "none"
@@ -2543,7 +2538,6 @@ def render_queue_status_card(queue_state_label: str, queued_count: int, running_
 
 @st.fragment(run_every=AUTO_REFRESH_SECONDS)
 def sidebar_monitor_fragment() -> None:
-    from app_core.colab_bridge import is_colab_only_mode
     if is_colab_only_mode():
         snapshot = system_snapshot()
         disk = snapshot["disk"]
@@ -2792,8 +2786,7 @@ def _active_colab_jobs() -> list[dict]:
     return active
 
 
-def render_queue_panel() -> None:
-    from app_core.colab_bridge import is_colab_only_mode
+def render_queue_panel() -> list[dict]:
     from app_ui.job_tables import render_compact_job_table
 
     cols = st.columns([3, 1], vertical_alignment="center")
@@ -2822,7 +2815,7 @@ def render_queue_panel() -> None:
 
     if not queue_jobs:
         st.info(t('No jobs are currently in the queue.'))
-        return
+        return []
 
     st.caption(
         t("Workflow badges: I = Initial Path, T = TSopt, R = IRC, V = Vib/Thermo, E = Energy Refine.")
@@ -2837,6 +2830,7 @@ def render_queue_panel() -> None:
         show_owner=True,
         show_chemiscope=False,
     )
+    return queue_jobs
 
 
 def render_recent_finished_panel(selected_session_id: str = "") -> None:
@@ -3036,9 +3030,11 @@ def render_job_detail(
         else:
             st.info(t('This job is not running. Refreshing the view.'))
         st.rerun()
-    if action_cols[3].button(t(':material/delete: Delete'), key=f"delete_{job['job_id']}", disabled=job["status"] == "running"):
+    if action_cols[3].button(t(':material/delete: Delete'), key=f"delete_{job['job_id']}", disabled=job["status"] in {"running", "colab_pending", "colab_running"}):
         delete_result = delete_job_from_queue(session_id, job["job_id"])
-        if delete_result == "deleted":
+        if delete_result == "colab_active":
+            st.warning(t("Active Colab jobs cannot be deleted."))
+        elif delete_result == "deleted":
             st.warning(t('Job deleted.'))
         elif delete_result == "deferred":
             st.info(t('Delete requested. The job will be removed automatically after a safe stop.'))
@@ -3378,13 +3374,15 @@ def render_session_config(session: dict) -> None:
         with st.expander("Advanced JSON preview", expanded=False):
             st.code(json.dumps(config, ensure_ascii=False, indent=2), language="json")
 
+        if is_colab_only_mode():
+            st.caption(t("PySCF basis, XC and solvent availability will be checked by the Colab worker."))
         actions = st.columns(3)
         save_pressed = actions[0].button(t(':material/save: Save config'), type="primary", width="stretch")
         reset_pressed = actions[1].button(t(':material/restart_alt: Restore defaults'), width="stretch")
         reload_pressed = actions[2].button(t(':material/refresh: Reload session values'), width="stretch")
 
     if save_pressed:
-        validation_errors, validation_warnings = split_issues(validate_pyscf_config_for_save(config))
+        validation_errors, validation_warnings = split_issues(validate_pyscf_config_for_save(config, structural_only=is_colab_only_mode()))
         if validation_errors:
             for message in validation_errors:
                 st.error(message)
@@ -3634,7 +3632,7 @@ def render_job_submission(session: dict) -> None:
 
         additional_methods = []
         extra_orbmol_version, extra_tauri_size, extra_upet_size = "v2", "l", "s"
-        if mode == "reactant_product" and not mf_scan_requested and method in MLIP_METHODS:
+        if mode == "reactant_product" and not mf_scan_requested and method in MLIP_METHODS and not is_colab_mode():
             extra_key = f"{session_id}_additional_primary_{method}"
             additional_methods = st.multiselect(
                 "Additional Primary methods (independent jobs)",
@@ -3784,7 +3782,7 @@ def render_job_submission(session: dict) -> None:
             key=save_fig_key,
             **widget_default_kwargs(save_fig_key, value=True),
         )
-        cross_worker_mode = os.environ.get("MOLSCOUT_EXECUTION_MODE") == "container"
+        cross_worker_mode = independent_workers()
         cross_backend_eligible = (method in MLIP_METHODS or method in {"pyscf", "pyscf_high"}) if cross_worker_mode else method == "orbmol"
         cross_backend_eligible = cross_backend_eligible and not mf_scan_active and preset != "Figure refresh only"
         cross_backend_settings = render_cross_backend_settings(
@@ -3906,7 +3904,7 @@ def submit_path(*,
 ):
     session_id = session["session_id"]
     owner_label = session.get("owner_label", "anonymous")
-    cross_worker_mode = os.environ.get("MOLSCOUT_EXECUTION_MODE") == "container"
+    cross_worker_mode = independent_workers()
     profile = (draft or {}).get("pyscf_config") or session.get("pyscf_config") or default_pyscf_config()
     use_files = source_mode in (t("Upload new files"), t("Paste XYZ"), t("Follow-up"))
     mf_scan_active = module_settings["init_path_method"] == "SCAN" and bool(module_settings.get("scan_mf_on"))
@@ -3932,6 +3930,8 @@ def submit_path(*,
         extra_orbmol_version=extra_orbmol_version, extra_tauri_size=extra_tauri_size, extra_upet_size=extra_upet_size)
     if mf_scan_active:
         specs = [(effective_method, specs[0][1])]
+    if additional_methods and is_colab_mode():
+        errors.append("Multiple Primary methods are unavailable on Colab.")
     if additional_methods and (not do_path or (not cross_worker_mode and (do_refine or selected_cross_backend_models(cross_backend_settings)))):
         errors.append("Multiple Primary methods require Initial Path; additional evaluation requires container execution.")
     for candidate, overrides in specs:
@@ -4116,6 +4116,13 @@ def submit_path(*,
         except Exception as exc:
             errors.append(f"Input validation failed: {exc}")
 
+    if is_colab_mode():
+        try:
+            validate_colab_method(effective_method, {**validation_config, **cross_backend_overrides})
+        except ValueError as exc:
+            errors.append(str(exc))
+    if do_vib and fixed_atoms:
+        validation_warnings.append(t("Fixed atoms are excluded from displacements. Free-molecule thermochemistry will be skipped."))
     if errors:
         for message in errors:
             st.error(message)
@@ -4323,7 +4330,11 @@ def submit_path(*,
                 st.warning(f"Could not remove draft {created['job_id']}: {cleanup_exc}")
         st.error(f"Job staging failed: {exc}")
         return
-    enqueue_jobs(staged_jobs)
+    try:
+        enqueue_jobs(staged_jobs)
+    except ValueError as exc:
+        st.error(str(exc))
+        return
     ensure_worker_running()
     st.success("Added to queue: " + ", ".join(f"{job['job_id']} ({method_display(job)})" for job in staged_jobs))
     return staged_jobs
@@ -4456,7 +4467,7 @@ def render_concat_submission(session: dict) -> None:
             key=save_fig_key,
             **widget_default_kwargs(save_fig_key, value=True),
         )
-        cross_worker_mode = os.environ.get("MOLSCOUT_EXECUTION_MODE") == "container"
+        cross_worker_mode = independent_workers()
         cross_backend_eligible = ((method in MLIP_METHODS or method in {"pyscf", "pyscf_high"}) if cross_worker_mode else method == "orbmol") and not bool(do_opt)
         cross_backend_settings = render_cross_backend_settings(
             f"{session_id}_cat",
@@ -4559,7 +4570,7 @@ def submit_concat(*,
 ):
     session_id = session["session_id"]
     owner_label = session.get("owner_label", "anonymous")
-    cross_worker_mode = os.environ.get("MOLSCOUT_EXECUTION_MODE") == "container"
+    cross_worker_mode = independent_workers()
     profile = (draft or {}).get("pyscf_config") or session.get("pyscf_config") or default_pyscf_config()
     use_files = source_mode != t("Select existing session files")
     errors: list[str] = []
@@ -4688,6 +4699,13 @@ def submit_concat(*,
         except Exception as exc:
             errors.append(f"Input validation failed: {exc}")
 
+    if is_colab_mode():
+        try:
+            validate_colab_method(effective_method, {**validation_config, **cross_backend_overrides})
+        except ValueError as exc:
+            errors.append(str(exc))
+    if do_vib and fixed_atoms:
+        validation_warnings.append(t("Fixed atoms are excluded from displacements. Free-molecule thermochemistry will be skipped."))
     if errors:
         for message in errors:
             st.error(message)
@@ -4824,7 +4842,11 @@ def submit_concat(*,
     job["manifest_path"] = str(manifest_path)
 
     save_job(job)
-    enqueue_job(job)
+    try:
+        enqueue_job(job)
+    except ValueError as exc:
+        st.error(str(exc))
+        return
     ensure_worker_running()
     st.success(tf(
         "Job `{job_id}` added to the queue.",
@@ -5013,8 +5035,7 @@ def render_session_jobs(session: dict) -> None:
 
 def render_artifact_evaluation(job: dict) -> None:
     from app_core.additional_jobs import trajectory_choices, stage_additional_job
-    from app_core.additional_settings import MODELS
-    if os.environ.get("MOLSCOUT_EXECUTION_MODE") != "container":
+    if not independent_workers():
         return
     related = [item for item in list_jobs(job['session_id']) if item.get('source_job_id') == job['job_id']]
     if related:
@@ -5065,7 +5086,7 @@ def render_artifact_evaluation(job: dict) -> None:
         with st.form(prefix + ('_er' if refine else '_spc')):
             artifact = st.selectbox("Target trajectory", choices, index=choices.index(default_target),
                                     key=prefix+('_target_er' if refine else '_target_spc'))
-            options = ['pyscf_high', 'pyscf'] if refine else list(MODELS)
+            options = ['pyscf_high', 'pyscf'] if refine else evaluation_models()
             model = st.selectbox("Method / model", options, key=prefix+('_method_er' if refine else '_method_spc'))
             forces = st.checkbox("Export forces", value=False, key=prefix+('_forces_er' if refine else '_forces_spc'))
             auxiliary = st.checkbox("Model-specific observables (Tauri / PySCF)", value=True,

@@ -8,24 +8,24 @@ Supports three container build/runtime modes controlled by MOLSCOUT_COLAB_MODE:
 from __future__ import annotations
 
 from contextvars import ContextVar
+from datetime import datetime, timezone
 import os
 import shutil
+import tempfile
 import time
 import uuid
 from pathlib import Path
 from typing import Any
 
+from .colab_transfer import INPUT_MARKER, IncompleteTransfer, pack, read_marker, transfer_name, unpack
 from .paths import LOCK_DIR
 from .session_manager import get_job, job_dir, save_job
 from .utils import locked_file, now_iso
 from .worker_contract import REQUEST, STATUS, atomic_json, make_request, read_json
 
 DEFAULT_COLAB_SYNC_DIR = "/opt/MolScout/colab_sync"
-COLAB_READY_MARKER = "COLAB_READY.json"
-COLAB_META_FILE = "colab_meta.json"
 COLAB_LOCK_FILE = LOCK_DIR / "colab_sync.lock"
 COLAB_ACTIVE_STATUSES = {"colab_pending", "colab_running"}
-COLAB_TERMINAL_STATUSES = {"completed", "failed", "cancelled", "deleted"}
 COLAB_SUPPORTED_WORKERS = {"orbmol", "main", "legacy"}
 COLAB_SUPPORTED_UI_METHODS = ("orbmol", "pyscf", "pyscf_high")
 COLAB_EXPORT_SKIP_NAMES = {
@@ -185,11 +185,6 @@ def ensure_sync_dirs(sync_dir: str | Path) -> dict[str, Path]:
     return dirs
 
 
-def bundle_name(session_id: str, job_id: str) -> str:
-    """Return a flat, unique directory name for a Colab job bundle."""
-    return f"{session_id}__{job_id}"
-
-
 def _visible_bundle_dirs(folder: Path) -> list[Path]:
     if not folder.exists() or not folder.is_dir():
         return []
@@ -221,135 +216,136 @@ def _copy_job_inputs_to_staging(job_root: Path, staging_dir: Path) -> None:
             shutil.copy2(entry, target)
 
 
-def export_job_to_colab(job: dict[str, Any], sync_dir: str | Path) -> dict[str, Any]:
-    """Export one staged MolScout job as a self-contained v3 Colab bundle.
+def validate_colab_method(method: str, config: dict) -> None:
+    """Apply the same capability check to forms, JSON and automatic children."""
+    from .additional_settings import model_spec
 
-    execution_request.json is written ONLY inside the Colab sync folder,
-    never into local data/sessions/.../jobs/<job_id>/, so the local Docker
-    dispatcher never picks up a Colab job.
-    """
-    dirs = ensure_sync_dirs(sync_dir)
-    session_id = str(job["session_id"])
-    job_id = str(job["job_id"])
-    job_root = job_dir(session_id, job_id)
-    if not job_root.exists():
-        raise FileNotFoundError(f"Job directory does not exist: {job_root}")
+    supported = {*COLAB_SUPPORTED_UI_METHODS, "orbmol+alpb"}
+    if method not in supported:
+        raise ValueError(f"Colab does not support {method!r}. Select OrbMol or PySCF.")
+    if config.get("SCAN_MF_ON") and config.get("SCAN_MF_MLIP_CALC_TYPE", "orbmol") not in {"orbmol", "orbmol+alpb"}:
+        raise ValueError("Colab MF-SCAN requires an OrbMol guide.")
+    if config.get("CROSS_BACKEND_MODELS"):
+        raise ValueError("Legacy PET cross-backend evaluation is unavailable on Colab.")
+    model = config.get("CROSS_WORKER_MODEL")
+    if model not in (None, "", "none") and model_spec(model)[0] != "orbmol":
+        raise ValueError(f"Colab does not support automatic evaluation with {model!r}.")
+    if config.get("REFINE_ENERGY_ON") and config.get("REFINE_CALC_TYPE", "pyscf_high") not in supported:
+        raise ValueError("Unsupported Colab refinement method.")
 
-    request = make_request(job, job_root)
-    worker = str(request.get("worker") or "")
-    if worker not in COLAB_SUPPORTED_WORKERS:
-        raise ValueError(
-            f"Colab worker currently supports OrbMol / GPU4PySCF ({sorted(COLAB_SUPPORTED_WORKERS)}), "
-            f"not '{worker}' (method={job.get('method')!r})."
-        )
 
-    name = bundle_name(session_id, job_id)
-    pending_target = dirs["pending"] / name
-    if pending_target.exists():
-        raise FileExistsError(f"Colab bundle already exists in pending/: {name}")
-
-    staging_dir = dirs["pending"] / f".staging_{name}_{uuid.uuid4().hex[:8]}"
+def _prepare(job, dirs, *, retry=False):
+    sid, jid = job["session_id"], job["job_id"]
+    current = get_job(sid, jid)
+    if not retry and current and current.get("status") in COLAB_ACTIVE_STATUSES:
+        raise ValueError(f"Already sent to Colab: {sid}/{jid}")
+    root = job_dir(sid, jid)
     try:
-        _copy_job_inputs_to_staging(job_root, staging_dir)
-        atomic_json(staging_dir / REQUEST, request)
-        exported_at = now_iso()
-        meta = {
-            "schema_version": 1,
-            "bundle_name": name,
-            "session_id": session_id,
-            "job_id": job_id,
-            "request_id": request["request_id"],
-            "worker": worker,
-            "deferred_refine": bool(request.get("deferred_refine")),
-            "method": str(job.get("method") or ""),
-            "workflow": str(job.get("workflow") or ""),
-            "exported_at": exported_at,
-        }
-        atomic_json(staging_dir / COLAB_META_FILE, meta)
-        staging_dir.rename(pending_target)
-        # Write readiness marker last so Drive sync sees complete files first.
-        atomic_json(
-            pending_target / COLAB_READY_MARKER,
-            {
-                "stage": "pending",
-                "request_id": request["request_id"],
-                "session_id": session_id,
-                "job_id": job_id,
-                "ready_at": exported_at,
-            },
-        )
-    except Exception:
-        _rmtree_retry(staging_dir)
-        raise
-
-    stdout_log = Path(job["stdout_log"])
-    stdout_log.parent.mkdir(parents=True, exist_ok=True)
-    stdout_log.write_text(
-        f"Exported to Colab sync folder: {pending_target}\n"
-        f"Worker: {worker} (deferred_refine={bool(request.get('deferred_refine'))})\n",
-        encoding="utf-8",
-    )
-
-    updated = dict(job)
-    updated.update(
-        status="colab_pending",
-        execution_mode="colab",
-        execution_request_id=request["request_id"],
-        worker_kind=worker,
-        deferred_refine=bool(request.get("deferred_refine")),
-        execution_stage="primary",
-        colab_bundle=name,
-        colab_sync_dir=str(dirs["root"]),
-        colab_exported_at=exported_at,
-        queue_position=None,
-        pid=None,
-        process_group_id=None,
-        exit_code=None,
-        completion_reason="",
-        status_message=f"Exported to Colab queue ({worker}).",
-    )
-    save_job(updated)
-    return updated
+        request = make_request(job, root)
+    except SystemExit as exc:
+        raise ValueError("Invalid worker arguments") from exc
+    args = request["arguments"]
+    config = dict(job.get("config_overrides") or {})
+    if args.get("config"):
+        config.update(read_json(root / args["config"]))
+    config.setdefault("REFINE_ENERGY_ON", args.get("refine", False))
+    validate_colab_method(args["method"], config)
+    if request["worker"] not in COLAB_SUPPORTED_WORKERS:
+        raise ValueError(f"Unsupported Colab worker: {request['worker']}")
+    name = transfer_name(request)
+    if any((dirs[stage] / name).exists() for stage in ("pending", "running", "done", "failed")):
+        raise FileExistsError(f"Colab request already exists: {name}")
+    return job, root, request
 
 
-def export_jobs_to_colab(jobs: list[dict[str, Any]], sync_dir: str | Path) -> list[dict[str, Any]]:
-    """Export one or more staged jobs to the Colab sync folder."""
-    ensure_sync_dirs(sync_dir)
-    return [export_job_to_colab(job, sync_dir) for job in jobs]
+def _publish(prepared, dirs):
+    """Prepare the whole group before exposing the first request to a runner."""
+    staged = []
+    try:
+        for job, root, request in prepared:
+            name = transfer_name(request)
+            stage = dirs["pending"] / f".staging_{name}"
+            stage.mkdir()
+            updated = dict(job, status="colab_pending", execution_mode="colab",
+                           execution_request_id=request["request_id"], worker_kind=request["worker"],
+                           deferred_refine=bool(request.get("deferred_refine")), execution_stage="primary",
+                           colab_bundle=name, colab_sync_dir=str(dirs["root"].resolve()),
+                           colab_exported_at=now_iso(), colab_heartbeat=None, colab_stale=False,
+                           colab_imported_at=None, colab_source_stage=None,
+                           started_at=None, finished_at=None, queue_position=None, pid=None,
+                           process_group_id=None, exit_code=None, completion_reason="",
+                           status_message=f"Exported to Colab queue ({request['worker']}).")
+            staged.append((job, updated, stage))
+            with tempfile.TemporaryDirectory() as tmp:
+                source = Path(tmp) / "input"
+                _copy_job_inputs_to_staging(root, source)
+                atomic_json(source / REQUEST, request)
+                archive = Path(tmp) / "input.zip"
+                marker = pack(source, archive, request, "pending")
+                shutil.copyfile(archive, stage / "input.zip")
+                atomic_json(stage / INPUT_MARKER, marker)
+
+        for previous, updated, stage in staged:
+            target = dirs["pending"] / updated["colab_bundle"]
+            save_job(updated)
+            try:
+                stage.rename(target)
+            except Exception:
+                save_job(previous)
+                raise
+        return [updated for _, updated, _ in staged]
+    finally:
+        for _, _, stage in staged:
+            if stage.exists():
+                _rmtree_retry(stage)
 
 
-def cancel_colab_pending(job: dict[str, Any], sync_dir: str | Path) -> bool:
-    """Remove a pending bundle before Colab picks it up and mark the job cancelled."""
-    dirs = queue_dirs(sync_dir)
-    name = str(job.get("colab_bundle") or bundle_name(str(job["session_id"]), str(job["job_id"])))
-    pending_target = dirs["pending"] / name
-    if not pending_target.exists():
-        return False
-    _rmtree_retry(pending_target)
-    updated = dict(job)
-    updated.update(
-        status="cancelled",
-        exit_code=143,
-        finished_at=now_iso(),
-        queue_position=None,
-        completion_reason="cancelled_before_colab_start",
-        status_message="Removed from Colab pending folder before execution.",
-    )
-    save_job(updated)
-    return True
+def export_job_to_colab(job: dict, sync_dir: str | Path) -> dict:
+    return export_jobs_to_colab([job], sync_dir)[0]
 
 
-def _bundle_identity(bundle_dir: Path) -> tuple[str, str, str]:
-    req = read_json(bundle_dir / REQUEST)
-    meta = read_json(bundle_dir / COLAB_META_FILE)
-    session_id = str(req.get("session_id") or meta.get("session_id") or "")
-    job_id = str(req.get("job_id") or meta.get("job_id") or "")
-    request_id = str(req.get("request_id") or meta.get("request_id") or "")
-    if (not session_id or not job_id) and "__" in bundle_dir.name:
-        parts = bundle_dir.name.split("__", 1)
-        session_id = session_id or parts[0]
-        job_id = job_id or parts[1]
-    return session_id, job_id, request_id
+def export_jobs_to_colab(jobs: list[dict], sync_dir: str | Path) -> list[dict]:
+    if len({(j["session_id"], j["job_id"]) for j in jobs}) != len(jobs):
+        raise ValueError("Duplicate Colab job in submission.")
+    with locked_file(COLAB_LOCK_FILE):
+        dirs = ensure_sync_dirs(sync_dir)
+        return _publish([_prepare(job, dirs) for job in jobs], dirs)
+
+
+def _matches(job, marker, dirs):
+    return (job and job.get("execution_mode") == "colab"
+            and job.get("execution_request_id") == marker["request_id"]
+            and job.get("colab_bundle") == transfer_name(marker)
+            and job.get("colab_sync_dir") == str(dirs["root"].resolve()))
+
+
+def _stale(heartbeat):
+    stamp = datetime.fromisoformat(heartbeat)
+    return (datetime.now(timezone.utc) - stamp).total_seconds() > 600
+
+
+def retry_interrupted(job: dict, sync_dir: str | Path) -> dict:
+    """Only an explicit operator action may replace an interrupted request."""
+    with locked_file(COLAB_LOCK_FILE):
+        dirs = ensure_sync_dirs(sync_dir)
+        current = get_job(job["session_id"], job["job_id"])
+        name = job["colab_bundle"]
+        running = dirs["running"] / name
+        if not running.is_dir():
+            raise ValueError("No matching interrupted job. Sync again.")
+        marker = read_marker(running, "pending")
+        if (not _matches(current, marker, dirs) or current.get("status") != "colab_running"
+                or not current.get("colab_stale") or any((dirs[s] / name).exists()
+                                                         for s in ("done", "failed", "pending"))):
+            raise ValueError("Request changed or results are arriving. Sync again.")
+        status = read_json(running / STATUS)
+        heartbeat = status.get("updated_at") or current["colab_heartbeat"]
+        if not _stale(heartbeat):
+            raise ValueError("Colab heartbeat resumed. Sync again.")
+        # Rebuild from the original, local job files. A late result will have a different ID.
+        new = _publish([_prepare(current, dirs, retry=True)], dirs)[0]
+        _rmtree_retry(running)
+        return new
 
 
 def _copy_colab_outputs_to_job(bundle_dir: Path, job_root: Path) -> None:
@@ -366,34 +362,6 @@ def _copy_colab_outputs_to_job(bundle_dir: Path, job_root: Path) -> None:
         shutil.copy2(req_src, job_root / "colab_execution_request.json")
 
 
-def _extract_runtime_and_exit_code(
-    bundle_dir: Path, stage_name: str
-) -> tuple[dict[str, Any], int | None]:
-    status_payload = read_json(bundle_dir / STATUS)
-    ready_payload = read_json(bundle_dir / COLAB_READY_MARKER)
-    phase = str(
-        status_payload.get("phase")
-        or ready_payload.get("phase")
-        or ("finished" if stage_name == "done" else "failed")
-    )
-    raw_code = status_payload.get("exit_code")
-    if raw_code is None:
-        raw_code = ready_payload.get("exit_code")
-    if raw_code is None:
-        exit_code: int | None = 0 if stage_name == "done" and phase == "finished" else 1
-    else:
-        exit_code = int(raw_code)
-    runtime = {
-        "phase": phase,
-        "finished_at": status_payload.get("finished_at")
-        or ready_payload.get("finished_at")
-        or now_iso(),
-        "exit_code": exit_code,
-        "signal": str(status_payload.get("error") or ""),
-    }
-    return runtime, exit_code
-
-
 def _finalize_imported_job(
     job: dict[str, Any], runtime: dict[str, Any], exit_code: int | None
 ) -> dict[str, Any]:
@@ -402,151 +370,116 @@ def _finalize_imported_job(
     return finalize_job(job, runtime, exit_code, process_group_running=False)
 
 
-def _stage_and_export_automatic_cross(
-    job: dict[str, Any], sync_dir: str | Path
-) -> dict[str, Any] | None:
-    if job.get("status") != "completed" or job.get("delete_requested"):
-        return None
+def _stage_and_export_automatic_cross(job, dirs, summary):
+    if job["status"] != "completed" or job.get("delete_requested"):
+        return
     from .additional_jobs import automatic_evaluation
 
+    child = None
     try:
         child = automatic_evaluation(job)
+        if child and child["status"] == "queued":
+            exported = _publish([_prepare(child, dirs)], dirs)[0]
+            job["cross_worker_status"] = f"Colab pending: {exported['job_id']}"
+            job["cross_worker_job_id"] = exported["job_id"]
+            save_job(job)
+            summary["auto_exported"].append(f"{job['session_id']}/{child['job_id']}")
     except Exception as exc:
-        job["cross_worker_status"] = f"Automatic evaluation not queued: {exc}"
+        message = f"Automatic evaluation not queued: {exc}"
+        if child:
+            saved = get_job(child["session_id"], child["job_id"])
+            if saved and saved["status"] == "queued":
+                save_job(dict(saved, status="failed", status_message=message, finished_at=now_iso()))
+        job["cross_worker_status"] = message
         save_job(job)
-        return None
-    if child and child.get("status") == "queued":
-        exported = export_job_to_colab(child, sync_dir)
-        job["cross_worker_status"] = f"Colab pending: {exported['job_id']}"
-        job["cross_worker_job_id"] = exported["job_id"]
+        summary["errors"].append(message)
+
+
+def _import_result(bundle, marker, job, dirs, summary):
+    stage = marker["stage"]
+    with tempfile.TemporaryDirectory() as tmp:
+        source = Path(tmp) / "result"
+        unpack(bundle, marker, source)
+        status = read_json(source / STATUS)
+        code = status.get("exit_code")
+        phase = "finished" if stage == "done" else "failed"
+        if (status.get("request_id") != marker["request_id"] or status.get("phase") != phase
+                or not isinstance(code, int) or (code == 0) != (stage == "done")):
+            raise ValueError("Inconsistent Colab result status")
+        root = job_dir(job["session_id"], job["job_id"])
+        if not root.is_dir():
+            raise ValueError("Local job files missing")
+        _copy_colab_outputs_to_job(source, root)
+    job["started_at"] = job.get("started_at") or status.get("started_at") or status.get("finished_at")
+    runtime = dict(status, signal=status.get("error") or "")
+    final = _finalize_imported_job(job, runtime, code)
+    final.update(colab_imported_at=now_iso(), colab_source_stage=stage, colab_stale=False)
+    if status.get("error"):
+        final["status_message"] = status["error"]
+    save_job(final)
+    summary["imported"].append({k: final[k] for k in ("session_id", "job_id", "status")})
+    _stage_and_export_automatic_cross(final, dirs, summary)
+    return final
+
+
+def _sync_running(bundle, marker, job, summary):
+    status = read_json(bundle / STATUS)
+    if status and status.get("request_id") != marker["request_id"]:
+        raise ValueError("Heartbeat request ID mismatch")
+    stamp = status.get("updated_at") or job.get("colab_heartbeat") or now_iso()
+    stale = _stale(stamp)
+    message = ("Heartbeat missing for over 10 minutes. Check the Colab runtime before retrying."
+               if stale else f"Colab running ({status.get('stage', 'primary')}).")
+    if (job.get("colab_heartbeat"), job.get("colab_stale")) != (stamp, stale):
+        job.update(status="colab_running", status_message=message, colab_heartbeat=stamp,
+                   colab_stale=stale, started_at=job.get("started_at") or stamp)
         save_job(job)
-        return exported
-    return None
+        log = bundle / "stdout.log"
+        if log.is_file():
+            shutil.copyfile(log, job["stdout_log"])
+    key = f"{job['session_id']}/{job['job_id']}"
+    summary["running"].append(key)
+    if stale:
+        summary["interrupted"].append(key)
 
 
-def _is_empty_or_metadata_free_dir(path: Path) -> bool:
-    try:
-        entries = [p for p in path.iterdir() if not p.name.startswith(".")]
-    except OSError:
-        return False
-    if not entries:
-        return True
-    return not any((path / name).is_file() for name in (REQUEST, COLAB_META_FILE, STATUS))
-
-
-def sync_colab_results(
-    sync_dir: str | Path,
-    *,
-    session_id: str | None = None,
-    delete_after_import: bool = True,
-) -> dict[str, list[Any]]:
-    """Sync running status, import finished/failed bundles, and clean stale running/ ghosts."""
+def sync_colab_results(sync_dir: str | Path, *, session_id: str | None = None,
+                       delete_after_import: bool = True) -> dict[str, list[Any]]:
     dirs = ensure_sync_dirs(sync_dir)
-    summary: dict[str, list[Any]] = {
-        "running": [],
-        "imported": [],
-        "auto_exported": [],
-        "cleaned_running": [],
-        "in_progress": [],
-        "orphaned": [],
-        "errors": [],
-    }
-
+    summary = {k: [] for k in ("running", "imported", "auto_exported", "cleaned_running",
+                               "in_progress", "orphaned", "errors", "interrupted")}
     with locked_file(COLAB_LOCK_FILE):
-        # 1. Import completed/failed bundles first so terminal DB states are current.
-        for stage_name in ("done", "failed"):
-            for bundle_dir in _visible_bundle_dirs(dirs[stage_name]):
-                if not (bundle_dir / COLAB_READY_MARKER).is_file():
-                    summary["in_progress"].append(bundle_dir.name)
-                    continue
-
-                sid, jid, req_id = _bundle_identity(bundle_dir)
-                if not sid or not jid:
-                    summary["orphaned"].append(bundle_dir.name)
-                    continue
-                if session_id and sid != session_id:
-                    continue
-
-                job = get_job(sid, jid)
-                if not job:
-                    summary["orphaned"].append(f"{sid}/{jid}")
-                    continue
-
+        for stage in ("done", "failed", "running"):
+            for bundle in _visible_bundle_dirs(dirs[stage]):
                 try:
-                    job_root = job_dir(sid, jid)
-                    job_root.mkdir(parents=True, exist_ok=True)
-                    _copy_colab_outputs_to_job(bundle_dir, job_root)
-                    runtime, exit_code = _extract_runtime_and_exit_code(bundle_dir, stage_name)
-                    job["execution_mode"] = "colab"
-                    if req_id and not job.get("execution_request_id"):
-                        job["execution_request_id"] = req_id
-                    if not job.get("started_at"):
-                        job["started_at"] = runtime.get("finished_at") or now_iso()
-                    finalized = _finalize_imported_job(job, runtime, exit_code)
-                    finalized["colab_imported_at"] = now_iso()
-                    finalized["colab_source_stage"] = stage_name
-                    save_job(finalized)
+                    marker = read_marker(bundle, "pending" if stage == "running" else stage)
+                    sid, jid = marker["session_id"], marker["job_id"]
+                    if session_id and session_id != sid:
+                        continue
+                    job = get_job(sid, jid)
+                    if not _matches(job, marker, dirs):
+                        summary["orphaned"].append(bundle.name)
+                        continue
+                    if stage == "running":
+                        if job["status"] in COLAB_ACTIVE_STATUSES:
+                            _sync_running(bundle, marker, job, summary)
+                        elif job.get("colab_imported_at") and delete_after_import and _rmtree_retry(bundle):
+                            summary["cleaned_running"].append(bundle.name)
+                        continue
 
-                    child = _stage_and_export_automatic_cross(finalized, sync_dir)
-                    if child:
-                        summary["auto_exported"].append(f"{sid}/{child['job_id']}")
-
-                    if delete_after_import:
-                        _rmtree_retry(bundle_dir)
-                        stale_running = dirs["running"] / bundle_dir.name
-                        if stale_running.exists() and _rmtree_retry(stale_running):
-                            summary["cleaned_running"].append(bundle_dir.name)
-
-                    summary["imported"].append(
-                        {"session_id": sid, "job_id": jid, "status": finalized["status"]}
-                    )
+                    if job["status"] in COLAB_ACTIVE_STATUSES:
+                        job = _import_result(bundle, marker, job, dirs, summary)
+                    if not job.get("colab_imported_at") or job.get("colab_source_stage") != stage:
+                        summary["orphaned"].append(bundle.name)
+                        continue
+                    # A complete transfer with invalid calculation outputs still needs inspection.
+                    if stage == "done" and job["status"] != "completed":
+                        summary["errors"].append(f"{sid}/{jid}: outputs failed validation. Drive copy retained.")
+                        continue
+                    if delete_after_import and not _rmtree_retry(bundle):
+                        summary["errors"].append(f"{sid}/{jid}: Drive cleanup pending")
+                except IncompleteTransfer:
+                    summary["in_progress"].append(bundle.name)
                 except Exception as exc:
-                    summary["errors"].append(f"{sid}/{jid}: {type(exc).__name__}: {exc}")
-
-        # 2. Reconcile running/: clean stale ghosts & reflect active running status.
-        for bundle_dir in _visible_bundle_dirs(dirs["running"]):
-            sid, jid, _ = _bundle_identity(bundle_dir)
-            if session_id and sid and sid != session_id:
-                continue
-
-            if _is_empty_or_metadata_free_dir(bundle_dir):
-                if delete_after_import and _rmtree_retry(bundle_dir):
-                    summary["cleaned_running"].append(bundle_dir.name)
-                continue
-
-            if not sid or not jid:
-                continue
-
-            job = get_job(sid, jid)
-            if not job:
-                continue
-
-            if job.get("status") in COLAB_TERMINAL_STATUSES:
-                if delete_after_import and _rmtree_retry(bundle_dir):
-                    summary["cleaned_running"].append(bundle_dir.name)
-                continue
-
-            if job.get("status") in COLAB_ACTIVE_STATUSES:
-                status_payload = read_json(bundle_dir / STATUS)
-                changed = job.get("status") != "colab_running"
-                job["status"] = "colab_running"
-                job["execution_mode"] = "colab"
-                if not job.get("started_at"):
-                    job["started_at"] = status_payload.get("updated_at") or now_iso()
-                    changed = True
-                stage_msg = status_payload.get("stage") or "primary"
-                msg = f"Running on Colab ({stage_msg})."
-                if job.get("status_message") != msg:
-                    job["status_message"] = msg
-                    changed = True
-                src_log = bundle_dir / "stdout.log"
-                if src_log.is_file():
-                    try:
-                        shutil.copy2(src_log, Path(job["stdout_log"]))
-                    except OSError:
-                        pass
-                if changed:
-                    save_job(job)
-                summary["running"].append(f"{sid}/{jid}")
-
+                    summary["errors"].append(f"{bundle.name}: {type(exc).__name__}: {exc}")
     return summary

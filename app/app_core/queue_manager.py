@@ -27,7 +27,20 @@ def enqueue_jobs(jobs: list[dict]) -> dict:
     from .colab_bridge import export_jobs_to_colab, get_colab_export_target
     colab_target = get_colab_export_target()
     if colab_target:
-        export_jobs_to_colab(jobs, colab_target)
+        try:
+            export_jobs_to_colab(jobs, colab_target)
+        except Exception as exc:
+            # A published request remains active even if the next Drive rename failed.
+            sent = []
+            for item in jobs:
+                saved = get_job(item["session_id"], item["job_id"])
+                if saved and saved.get("status") in {"colab_pending", "colab_running"}:
+                    sent.append(item["job_id"])
+                elif saved and saved.get("status") == "queued":
+                    save_job(dict(saved, status="failed", finished_at=now_iso(),
+                                  completion_reason="colab_export_failed", status_message=str(exc)))
+            detail = f" Already published: {', '.join(sent)}." if sent else ""
+            raise ValueError(f"Colab export failed: {exc}.{detail}") from exc
         return read_queue_state()
     def mutator(state: dict):
         keys = [queue_key(job["session_id"], job["job_id"]) for job in jobs]
@@ -116,6 +129,9 @@ def delete_job_from_queue(session_id: str, job_id: str) -> str:
         nonlocal result
         job = get_job(session_id, job_id)
         if not job:
+            return state
+        if job["status"] in {"colab_pending", "colab_running"}:
+            result = "colab_active"
             return state
         job = sync_job_status(job)
         if job["status"] in {"running", "cancel_requested"}:

@@ -11,6 +11,9 @@ ENV DEBIAN_FRONTEND=noninteractive \
 ARG GPU4PYSCF_REF=v1.9.3
 # Preserve the tested default. Set to 0 only for the optional MLIP-free main build.
 ARG INSTALL_LEGACY_MLIP=1
+# Colab backend integration mode baked into the image: optional | off | only
+ARG MOLSCOUT_COLAB_MODE=optional
+ENV MOLSCOUT_COLAB_MODE=${MOLSCOUT_COLAB_MODE}
 
 RUN echo "ttf-mscorefonts-installer msttcorefonts/accepted-mscorefonts-eula select true" \
         | debconf-set-selections \

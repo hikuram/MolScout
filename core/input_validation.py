@@ -478,19 +478,23 @@ def _validate_he_profile_smoke(profile_name: str, profile: Mapping[str, object])
     return issues
 
 
-def validate_pyscf_config_for_save(config: Mapping[str, object]) -> list[ValidationIssue]:
+def validate_pyscf_config_for_save(
+    config: Mapping[str, object], *, structural_only: bool = False,
+    profiles: tuple[str, ...] = ("pyscf", "pyscf_high"),
+) -> list[ValidationIssue]:
     """Run a lightweight He smoke test and validate configured SMD settings.
 
     The test intentionally excludes ECP compatibility. ECPs are element-specific
     and are validated naturally when the real calculator is constructed.
     """
     issues: list[ValidationIssue] = []
-    try:
-        from pyscf import dft, gto
-    except Exception as exc:
-        return [error("pyscf_unavailable", f"PySCF validation could not start: {exc}")]
+    if not structural_only:
+        try:
+            from pyscf import dft, gto
+        except Exception as exc:
+            return [error("pyscf_unavailable", f"PySCF validation could not start: {exc}")]
 
-    for profile_name in ("pyscf", "pyscf_high"):
+    for profile_name in profiles:
         profile = config.get(profile_name, {})
         if not isinstance(profile, Mapping):
             issues.append(error(
@@ -499,7 +503,18 @@ def validate_pyscf_config_for_save(config: Mapping[str, object]) -> list[Validat
             ))
             continue
 
-        issues.extend(_validate_he_profile_smoke(profile_name, profile))
+        if structural_only:
+            # The 3c basis is selected by GPU4PySCF on the compute host.
+            try:
+                xc = profile.get("xc")
+                if not isinstance(xc, str) or not xc.strip():
+                    raise ValueError("XC must not be empty")
+                if not _normalize_pyscf_method_name(xc).endswith("3c"):
+                    _resolve_he_smoke_profile(profile)
+            except ValueError as exc:
+                issues.append(error("invalid_pyscf_profile", f"Profile '{profile_name}': {exc}"))
+        else:
+            issues.extend(_validate_he_profile_smoke(profile_name, profile))
 
         if not bool(profile.get("with_solvent", False)):
             continue
@@ -514,6 +529,14 @@ def validate_pyscf_config_for_save(config: Mapping[str, object]) -> list[Validat
 
         solvent = str(profile.get("solvent", "water"))
         try:
+            if structural_only:
+                if not solvent.strip():
+                    raise ValueError("SMD solvent must not be empty")
+                if profile.get("eps") is not None:
+                    eps = float(profile["eps"])
+                    if not math.isfinite(eps) or eps <= 0:
+                        raise ValueError("custom eps must be a finite positive number")
+                continue
             canonical = _resolve_installed_smd_name(solvent)
             # Keep the solvent test independent from the user's XC. This tells us
             # whether the configured SMD model/name itself can be constructed.

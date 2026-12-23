@@ -369,3 +369,55 @@ def test_hyff_additional_primary(gui, parent, monkeypatch):
     assert [j["method"] for j in queued] == ["orbmol+alpb", "hyff-mol-pro"]
     assert [j["config_overrides"]["ALPB_SOLVENT"] for j in queued] == ["water", "None"]
     assert len({j["output_dir"] for j in queued}) == 2
+
+
+@pytest.mark.parametrize("mode", ["only", "optional"])
+def test_colab_methods_match_worker_capabilities(gui, monkeypatch, mode):
+    from app_ui.colab_ui import COLAB_ENABLED_KEY
+    monkeypatch.setenv("MOLSCOUT_COLAB_MODE", mode)
+    if mode == "only":
+        monkeypatch.setenv("MOLSCOUT_EXECUTION_MODE", "colab")
+    app = submit_app(monkeypatch)
+    app.session_state[COLAB_ENABLED_KEY] = True
+    app.run()
+    assert not app.exception
+    assert next(w for w in app.selectbox if w.label == "Method").options == ["orbmol", "pyscf", "pyscf_high"]
+    assert not any("Additional Primary" in w.label for w in app.multiselect)
+    assert next(w for w in app.selectbox if w.label == "Evaluation model").options == ["none", "orbmol-v1", "orbmol-v2"]
+
+
+def test_lightweight_profile_validation(monkeypatch):
+    from input_validation import validate_pyscf_config_for_save
+    monkeypatch.setitem(sys.modules, "pyscf", None)
+    config = sm.default_pyscf_config()
+    assert not validate_pyscf_config_for_save(config, structural_only=True)
+    assert validate_pyscf_config_for_save(config)[0].code == "pyscf_unavailable"
+    for patch in ({"xc": ""}, {"xc": "pbe", "basis": ""}, {"eps": -1}, {"solvent_model": "bad"}):
+        invalid = dict(config, pyscf={**config["pyscf"], **patch})
+        assert validate_pyscf_config_for_save(invalid, structural_only=True)
+
+
+@pytest.mark.parametrize("status", ["colab_pending", "colab_running"])
+def test_active_colab_job_cannot_be_deleted(monkeypatch, status):
+    from app_core import queue_manager as queue
+    monkeypatch.setattr(queue, "get_job", lambda *args: {"status": status})
+    monkeypatch.setattr(queue, "mutate_queue_state", lambda fn: fn({"jobs": []}))
+    monkeypatch.setattr(queue, "delete_job_record", lambda *args: pytest.fail("active job deleted"))
+    assert queue.delete_job_from_queue("s", "j") == "colab_active"
+
+
+def test_colab_pyscf_save_button(gui, monkeypatch):
+    from streamlit.testing.v1 import AppTest
+    from app_ui import sidebar
+    views, _, _ = gui
+    session = dict(session_id="test", pyscf_config=sm.default_pyscf_config())
+    stored = []
+    monkeypatch.setenv("MOLSCOUT_COLAB_MODE", "only")
+    monkeypatch.setitem(sys.modules, "pyscf", None)
+    monkeypatch.setattr(sidebar, "get_selected_session", lambda: session)
+    monkeypatch.setattr(views, "save_session", stored.append)
+    app = AppTest.from_file(str(ROOT / "app/app_pages/pyscf.py"), default_timeout=15).run()
+    assert not app.exception
+    next(b for b in app.button if "Save config" in b.label).click().run()
+    assert not app.exception and not app.error
+    assert stored[0]["pyscf_config"]["pyscf"]["xc"] == session["pyscf_config"]["pyscf"]["xc"]

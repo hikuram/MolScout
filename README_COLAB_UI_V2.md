@@ -25,15 +25,4 @@
 
 ## 適用手順
 
-1. リポジトリ直下にこの ZIP を展開し、新規ファイルおよび `app/app_ui/views.py` を配置します（`views.py` に独自変更がある場合は `patches/views_queue_table_and_colab_modes.patch` を `git apply` してください）。
-2. 既存ファイル（`Dockerfile`, `compose.yaml`, `app_main.py`, `queue_manager.py`, `badges.py`, `submit.py`, `submit_json.py`, `ja.json`）へ自動パッチを当てます。
-   ```bash
-   python3 scripts/apply_colab_bridge.py --dry-run
-   python3 scripts/apply_colab_bridge.py
-   ```
-3. 単体テストを実行します。
-   ```bash
-   python3 -m unittest discover -s tests -p "test_colab_*.py" -v
-   # pytest を使う場合: pytest tests/test_colab_ui_and_modes.py tests/test_population_settings.py
-   ```
-4. お好みのパターン（`compose.colab-only.yaml` または `MOLSCOUT_COLAB_MODE=optional|off`）でコンテナを再ビルド・起動します。
+Phase 6.1 / 6.2 では設定を適用済みです。[移行方法と実機確認手順](README_COLAB_BRIDGE.md) を参照してください。

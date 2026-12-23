@@ -11,14 +11,12 @@ import json
 import os
 import shutil
 import subprocess
+import sys
+import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-REQUEST = "execution_request.json"
-STATUS = "execution_status.json"
-META_FILE = "colab_meta.json"
-READY_MARKER = "COLAB_READY.json"
 SUPPORTED_WORKERS = {"orbmol", "main", "legacy"}
 
 
@@ -33,50 +31,6 @@ def write_json_atomic(path: Path, payload: dict) -> None:
     os.replace(tmp, path)
 
 
-def read_json(path: Path) -> dict:
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (FileNotFoundError, json.JSONDecodeError):
-        return {}
-
-
-def rmtree_with_retry(path: Path, *, attempts: int = 6, delay: float = 1.0) -> bool:
-    """Reliably delete a Google Drive FUSE directory, retrying transient EBUSY/ENOTEMPTY."""
-    if not path.exists():
-        return True
-    last_exc: Exception | None = None
-    for attempt in range(attempts):
-        try:
-            shutil.rmtree(path)
-            return True
-        except FileNotFoundError:
-            return True
-        except OSError as exc:
-            last_exc = exc
-            # Remove individual files first so Drive FUSE sees an empty dir
-            for root, dirs, files in os.walk(path, topdown=False):
-                for fname in files:
-                    try:
-                        (Path(root) / fname).unlink(missing_ok=True)
-                    except OSError:
-                        pass
-                for dname in dirs:
-                    try:
-                        (Path(root) / dname).rmdir()
-                    except OSError:
-                        pass
-            try:
-                path.rmdir()
-                return True
-            except FileNotFoundError:
-                return True
-            except OSError as exc2:
-                last_exc = exc2
-            time.sleep(delay * (attempt + 1))
-    print(f"[Colab][Warn] Could not fully delete {path}: {last_exc}", flush=True)
-    return not path.exists()
-
-
 def build_worker_env(
     *,
     repo_dir: Path,
@@ -89,6 +43,7 @@ def build_worker_env(
         {
             "PYTHONPATH": f"{repo_dir / 'app'}:{repo_dir / 'core'}",
             "MOLSCOUT_WORKER_KIND": worker_kind,
+            "MOLSCOUT_COLAB_RUNNER": "1",
             "SELLA_DISABLE_GPU": "1",
             "MPLBACKEND": "Agg",
             "PYTHONUNBUFFERED": "1",
@@ -123,6 +78,7 @@ def run_stage_subprocess(
     append_log: bool = False,
     heartbeat_sec: float = 15.0,
 ) -> int:
+    from app_core.colab_transfer import STATUS
     mode = "a" if append_log else "w"
     stdout_log.parent.mkdir(parents=True, exist_ok=True)
     with stdout_log.open(mode, encoding="utf-8") as handle:
@@ -143,23 +99,21 @@ def run_stage_subprocess(
         while True:
             ret = proc.poll()
             now = time.monotonic()
-            # Only push heartbeat while still running so we don't write to running_dir
-            # right before deleting it at job completion (avoids Drive FUSE races).
             if ret is None and (now - last_push) >= heartbeat_sec:
-                write_json_atomic(
-                    running_dir / STATUS,
-                    {
-                        "schema_version": 1,
-                        "request_id": req["request_id"],
-                        "phase": "running",
-                        "stage": stage,
-                        "updated_at": now_iso(),
-                    },
-                )
                 try:
+                    write_json_atomic(
+                        running_dir / STATUS,
+                        {
+                            "schema_version": 1,
+                            "request_id": req["request_id"],
+                            "phase": "running",
+                            "stage": stage,
+                            "updated_at": now_iso(),
+                        },
+                    )
                     shutil.copy2(stdout_log, running_dir / "stdout.log")
-                except OSError:
-                    pass
+                except OSError as exc:
+                    print(f"[Colab] Heartbeat delayed: {exc}", flush=True)
                 last_push = now
             if ret is not None:
                 return int(ret)
@@ -175,151 +129,106 @@ def process_one_bundle(
     work_root: Path,
     python_bin: Path | None = None,
 ) -> tuple[str, int]:
-    queue_root = drive_root / "queue"
-    running_dir = queue_root / "running" / pending_bundle.name
-    done_dir = queue_root / "done" / pending_bundle.name
-    failed_dir = queue_root / "failed" / pending_bundle.name
-    for d in (queue_root / "running", queue_root / "done", queue_root / "failed", work_root):
-        d.mkdir(parents=True, exist_ok=True)
+    from app_core.colab_transfer import RESULT_MARKER, STATUS, IncompleteTransfer, pack, read_marker, unpack
 
-    # Copy bundle to fast local SSD first, then create a lightweight running/ status dir
-    # (only metadata + heartbeat/log) instead of moving heavy input trees on Drive FUSE.
-    work_dir = work_root / pending_bundle.name
-    if work_dir.exists():
-        shutil.rmtree(work_dir)
-    shutil.copytree(pending_bundle, work_dir)
-    (work_dir / READY_MARKER).unlink(missing_ok=True)
+    queue = drive_root / "queue"
+    running_dir = queue / "running" / pending_bundle.name
+    for stage in ("running", "done", "failed"):
+        (queue / stage).mkdir(parents=True, exist_ok=True)
+    work_root.mkdir(parents=True, exist_ok=True)
+    # Verify before claiming. A partial Drive download must remain pending.
+    try:
+        marker = read_marker(pending_bundle, "pending")
+        scratch = Path(tempfile.mkdtemp(prefix="job-", dir=work_root))
+        work_dir = scratch / "work"
+        try:
+            req = unpack(pending_bundle, marker, work_dir)
+        except Exception:
+            shutil.rmtree(scratch, ignore_errors=True)
+            raise
+    except IncompleteTransfer as exc:
+        print(f"[Colab] {pending_bundle.name}: {exc}", flush=True)
+        return "pending", 0
 
-    if running_dir.exists():
-        rmtree_with_retry(running_dir)
-    running_dir.mkdir(parents=True, exist_ok=True)
-    for meta_name in (REQUEST, META_FILE):
-        src_meta = work_dir / meta_name
-        if src_meta.is_file():
-            shutil.copy2(src_meta, running_dir / meta_name)
-    rmtree_with_retry(pending_bundle)
+    # One runner per sync root. Do not replay an old pending folder after Drive resync.
+    claims = queue / ".claims"
+    claims.mkdir(exist_ok=True)
+    claim = claims / pending_bundle.name
+    if claim.exists() or running_dir.exists():
+        shutil.rmtree(scratch, ignore_errors=True)
+        return "claimed", 0
+    try:
+        # Move first. A disconnect from here onwards leaves a recoverable input.
+        pending_bundle.rename(running_dir)
+        claim.touch(exist_ok=False)
+    except OSError:
+        shutil.rmtree(scratch, ignore_errors=True)
+        raise
 
-    req = read_json(work_dir / REQUEST)
-    worker = str(req.get("worker") or "")
-    rid = str(req.get("request_id") or "")
-    deferred = bool(req.get("deferred_refine"))
+    started = now_iso()
+    rid = req["request_id"]
+    worker = req.get("worker")
     stdout_log = work_dir / "stdout.log"
-    py = python_bin or (env_dir / "bin" / "python")
-
-    write_json_atomic(
-        running_dir / STATUS,
-        {
-            "schema_version": 1,
-            "request_id": rid,
-            "phase": "running",
-            "stage": "primary",
-            "updated_at": now_iso(),
-        },
-    )
-
     error_msg = ""
-    exit_code = 1
-
-    if worker not in SUPPORTED_WORKERS:
-        error_msg = (
-            f"Unsupported worker '{worker}' for this Colab notebook. "
-            f"Supported: {sorted(SUPPORTED_WORKERS)}"
-        )
-        stdout_log.write_text(error_msg + "\n", encoding="utf-8")
-        exit_code = 2
-    else:
-        print(
-            f"[Colab] Starting {pending_bundle.name} | worker={worker} | deferred_refine={deferred}",
-            flush=True,
-        )
-        env = build_worker_env(
-            repo_dir=repo_dir,
-            drive_root=drive_root,
-            worker_kind=worker,
-            env_dir=env_dir,
-        )
-        exit_code = run_stage_subprocess(
-            python_bin=py,
-            module_name="app_core.container_worker",
-            work_dir=work_dir,
-            running_dir=running_dir,
-            stdout_log=stdout_log,
-            env=env,
-            req=req,
-            stage="primary",
-            append_log=False,
-        )
-
-        # Primary subprocess exited -> PyTorch/OrbMol VRAM is fully released before GPU4PySCF.
-        if exit_code == 0 and deferred:
-            print(f"[Colab] Starting deferred DFT refinement for {pending_bundle.name}", flush=True)
-            env_dft = build_worker_env(
-                repo_dir=repo_dir,
-                drive_root=drive_root,
-                worker_kind="main",
-                env_dir=env_dir,
-            )
+    try:
+        write_json_atomic(running_dir / STATUS, {
+            "schema_version": 1, "request_id": rid, "phase": "running",
+            "stage": "primary", "updated_at": started,
+        })
+        if worker not in SUPPORTED_WORKERS:
+            raise ValueError(f"Unsupported Colab worker {worker!r}")
+        stages = [("primary", worker, "app_core.container_worker")]
+        if req.get("deferred_refine"):
+            stages.append(("refinement", "main", "app_core.refinement_runner"))
+        for stage, kind, module in stages:
+            print(f"[Colab] {pending_bundle.name} | {kind} | {stage}", flush=True)
+            env = build_worker_env(repo_dir=repo_dir, drive_root=drive_root,
+                                   worker_kind=kind, env_dir=env_dir)
             exit_code = run_stage_subprocess(
-                python_bin=py,
-                module_name="app_core.refinement_runner",
-                work_dir=work_dir,
-                running_dir=running_dir,
-                stdout_log=stdout_log,
-                env=env_dft,
-                req=req,
-                stage="refinement",
-                append_log=True,
+                python_bin=python_bin or env_dir / "bin" / "python", module_name=module,
+                work_dir=work_dir, running_dir=running_dir, stdout_log=stdout_log,
+                env=env, req=req, stage=stage, append_log=stage == "refinement",
             )
+            if exit_code:
+                break
+    except Exception as exc:
+        exit_code = 1
+        error_msg = f"{type(exc).__name__}: {exc}"
+        with stdout_log.open("a", encoding="utf-8") as handle:
+            print(error_msg, file=handle)
 
-    finished_at = now_iso()
-    phase = "finished" if exit_code == 0 else "failed"
-    write_json_atomic(
-        work_dir / STATUS,
-        {
-            "schema_version": 1,
-            "request_id": rid,
-            "phase": phase,
-            "exit_code": exit_code,
-            "finished_at": finished_at,
-            "updated_at": finished_at,
-            "error": error_msg,
-        },
-    )
-
-    dest = done_dir if exit_code == 0 else failed_dir
-    if dest.exists():
-        rmtree_with_retry(dest)
-    staging_dest = dest.parent / f".uploading_{dest.name}"
-    if staging_dest.exists():
-        rmtree_with_retry(staging_dest)
-
-    shutil.copytree(work_dir, staging_dest)
-    staging_dest.rename(dest)
-    # Write COLAB_READY.json last so the on-prem GUI only imports complete outputs.
-    write_json_atomic(
-        dest / READY_MARKER,
-        {
-            "stage": "done" if exit_code == 0 else "failed",
-            "request_id": rid,
-            "phase": phase,
-            "exit_code": exit_code,
-            "finished_at": finished_at,
-        },
-    )
-
-    rmtree_with_retry(running_dir)
-    shutil.rmtree(work_dir, ignore_errors=True)
-    print(f"[Colab] Completed {pending_bundle.name} -> {dest.parent.name}/ (exit={exit_code})", flush=True)
-    return dest.parent.name, exit_code
+    finished = now_iso()
+    result_stage = "done" if exit_code == 0 else "failed"
+    write_json_atomic(work_dir / STATUS, {
+        "schema_version": 1, "request_id": rid, "started_at": started,
+        "phase": "finished" if exit_code == 0 else "failed", "exit_code": exit_code,
+        "finished_at": finished, "updated_at": finished, "error": error_msg,
+        "code_revision": os.environ.get("MOLSCOUT_CODE_REVISION", ""),
+    })
+    archive = scratch / "result.zip"
+    result = pack(work_dir, archive, req, result_stage)
+    dest = queue / result_stage / pending_bundle.name
+    upload = dest.with_name(".uploading_" + dest.name)
+    upload.mkdir()
+    shutil.copyfile(archive, upload / "result.zip")
+    write_json_atomic(upload / RESULT_MARKER, result)
+    upload.rename(dest)
+    # Keep the original inputs until the GUI acknowledges this exact request.
+    shutil.rmtree(scratch, ignore_errors=True)
+    print(f"[Colab] Completed {pending_bundle.name} -> {result_stage}/ (exit={exit_code})", flush=True)
+    return result_stage, exit_code
 
 
 def find_ready_pending(drive_root: Path) -> list[Path]:
+    from app_core.colab_transfer import INPUT_MARKER
     pending_root = drive_root / "queue" / "pending"
     if not pending_root.is_dir():
         return []
     ready = []
     for entry in sorted(pending_root.iterdir()):
-        if entry.is_dir() and not entry.name.startswith(".") and (entry / READY_MARKER).is_file():
+        if entry.is_dir() and not entry.name.startswith(".") and (entry / INPUT_MARKER).is_file():
+            if (drive_root / "queue" / ".claims" / entry.name).exists():
+                continue
             ready.append(entry)
     return ready
 
@@ -333,6 +242,7 @@ def main() -> int:
     parser.add_argument("--poll-seconds", type=float, default=15.0)
     parser.add_argument("--run-once", action="store_true", help="Drain current pending queue and exit")
     args = parser.parse_args()
+    sys.path.insert(0, str(args.repo_dir.resolve() / "app"))
 
     for sub in ("pending", "running", "done", "failed"):
         (args.drive_root / "queue" / sub).mkdir(parents=True, exist_ok=True)
@@ -343,26 +253,29 @@ def main() -> int:
         flush=True,
     )
     processed = 0
+    failures = 0
     while True:
         ready = find_ready_pending(args.drive_root)
         if ready:
             for bundle in ready:
-                process_one_bundle(
-                    pending_bundle=bundle,
-                    drive_root=args.drive_root,
-                    repo_dir=args.repo_dir,
-                    env_dir=args.env_dir,
-                    work_root=args.work_root,
-                )
-                processed += 1
-            if args.run_once:
-                break
-        else:
-            if args.run_once:
-                print(f"[Colab] Queue empty (processed {processed} job(s)). Exiting.", flush=True)
-                break
-            time.sleep(args.poll_seconds)
-    return 0
+                try:
+                    state, _ = process_one_bundle(
+                        pending_bundle=bundle,
+                        drive_root=args.drive_root,
+                        repo_dir=args.repo_dir,
+                        env_dir=args.env_dir,
+                        work_root=args.work_root,
+                    )
+                    processed += int(state in {"failed", "done"})
+                    failures += int(state == "failed")
+                except Exception as exc:
+                    failures += 1
+                    print(f"[Colab] {bundle.name}: {type(exc).__name__}: {exc}", flush=True)
+        if args.run_once:
+            break
+        time.sleep(args.poll_seconds)
+    print(f"[Colab] Processed {processed}, failed {failures}.", flush=True)
+    return int(bool(failures))
 
 
 if __name__ == "__main__":

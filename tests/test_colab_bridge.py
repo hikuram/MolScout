@@ -153,48 +153,164 @@ class ColabBridgeTestCase(unittest.TestCase):
         self.save_job_fn(job)
         return root, job
 
-    def test_sync_cleans_leftover_running_ghost_on_done_import(self) -> None:
-        _, job = self.seed_job("001-ghost", method="orbmol", deferred_refine=False)
-        self.bridge.export_job_to_colab(job, self.sync_dir)
+    def test_group_preflight_before_first_publication(self):
+        _, good = self.seed_job("good")
+        _, bad = self.seed_job("bad", "so3lr-tauri")
+        with self.assertRaises(ValueError):
+            self.bridge.export_jobs_to_colab([good, bad], self.sync_dir)
+        self.assertEqual(self.bridge.colab_queue_counts(self.sync_dir)["pending"], 0)
+        self.assertEqual(self.db["sess-01", "good"]["status"], "queued")
+        for key, value in (("CROSS_WORKER_MODEL", "pet-omol-l"), ("CROSS_BACKEND_MODELS", ["pet-omol-l"])):
+            with self.assertRaises(ValueError):
+                self.bridge.export_job_to_colab(dict(good, config_overrides={key: value}), self.sync_dir)
 
-        bname = "sess-01__001-ghost"
-        pending = self.sync_dir / "queue" / "pending" / bname
-        done = self.sync_dir / "queue" / "done" / bname
-        running_ghost = self.sync_dir / "queue" / "running" / bname
-        pending.rename(done)
-        (done / "run_output").mkdir(exist_ok=True)
-        (done / "run_output" / "result.csv").write_text("# image,energy [eV]\n0,-1.0\n", encoding="utf-8")
-        (done / "execution_status.json").write_text(json.dumps({"phase": "finished", "exit_code": 0}), encoding="utf-8")
-        (done / "COLAB_READY.json").write_text(json.dumps({"stage": "done", "exit_code": 0}), encoding="utf-8")
+    def test_ready_alone_or_wrong_request_never_finalizes(self):
+        root, job = self.seed_job("early")
+        saved = self.bridge.export_job_to_colab(job, self.sync_dir)
+        done = self.sync_dir / "queue" / "done" / saved["colab_bundle"]
+        done.mkdir()
+        marker = done / "COLAB_READY.json"
+        marker.write_text(json.dumps(dict(stage="done", exit_code=0)))
+        self.bridge.sync_colab_results(self.sync_dir)
+        self.assertTrue(done.exists())
+        self.assertFalse(self.finalized_calls)
+        self.make_result(saved)
+        zip_path = done / "result.zip"
+        good = zip_path.read_bytes()
+        zip_path.write_bytes(good[:-1])
+        self.bridge.sync_colab_results(self.sync_dir)
+        zip_path.write_bytes(b"X" + good[1:])
+        self.bridge.sync_colab_results(self.sync_dir)
+        zip_path.write_bytes(good)
+        self.save_job_fn(dict(saved, execution_request_id="another"))
+        self.bridge.sync_colab_results(self.sync_dir)
+        self.assertFalse(self.finalized_calls)
+        self.assertFalse((root / 'run_output').exists())
+        self.save_job_fn(saved)
+        for _ in range(2):
+            self.bridge.sync_colab_results(self.sync_dir, delete_after_import=False)
+        self.assertEqual(len(self.finalized_calls), 1)
 
-        # Simulate Drive leaving a stale copy in running/
-        running_ghost.mkdir(parents=True)
-        (running_ghost / "stdout.log").write_text("stale\n", encoding="utf-8")
+    def make_result(self, saved):
+        from app_core.colab_transfer import pack, unpack, read_marker
+        pending = self.sync_dir / "queue/pending" / saved["colab_bundle"]
+        dest = self.sync_dir / "queue/done" / pending.name
+        dest.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory() as path:
+            work = Path(path) / "work"
+            req = unpack(pending, read_marker(pending, "pending"), work)
+            (work / "run_output").mkdir()
+            (work / "run_output/result.csv").write_text("x,y\n1,2\n")
+            (work / "execution_status.json").write_text(json.dumps({
+                "request_id": req["request_id"], "phase": "finished", "exit_code": 0}))
+            marker = pack(work, dest / "result.zip", req, "done")
+            (dest / "COLAB_READY.json").write_text(json.dumps(marker))
+        return pending
 
-        summary = self.bridge.sync_colab_results(self.sync_dir, delete_after_import=True)
+    def test_sync_cleans_only_matching_running_after_import(self):
+        _, job = self.seed_job("ghost")
+        saved = self.bridge.export_job_to_colab(job, self.sync_dir)
+        pending = self.make_result(saved)
+        running = self.sync_dir / "queue/running"
+        pending.rename(running / pending.name)
+        other = running / "still_syncing"
+        other.mkdir()
+        (other / "stdout.log").write_text("partial")
+        summary = self.bridge.sync_colab_results(self.sync_dir)
         self.assertEqual(len(summary["imported"]), 1)
-        self.assertIn(bname, summary["cleaned_running"])
-        self.assertFalse(running_ghost.exists())
-        self.assertEqual(self.bridge.colab_queue_counts(self.sync_dir)["running"], 0)
+        self.assertEqual(summary["cleaned_running"], [pending.name])
+        self.assertTrue(other.exists())
 
-    def test_sync_cleans_resurrected_running_folder_for_completed_job_and_empty_dirs(self) -> None:
-        _, job = self.seed_job("002-resurrected", method="orbmol", deferred_refine=False)
-        job["status"] = "completed"
-        self.save_job_fn(job)
+    def test_runner_checks_inputs_and_returns_launch_failure(self):
+        import colab_runner
+        _, job = self.seed_job("launch")
+        saved = self.bridge.export_job_to_colab(job, self.sync_dir)
+        pending = self.sync_dir / "queue/pending" / saved["colab_bundle"]
+        args = dict(pending_bundle=pending, drive_root=self.sync_dir, repo_dir=ROOT,
+                    env_dir=self.tmp_path / "missing", work_root=self.tmp_path / "local")
+        path = pending / "input.zip"
+        original = path.read_bytes()
+        path.write_bytes(original[:40])
+        self.assertEqual(colab_runner.process_one_bundle(**args)[0], "pending")
+        self.assertTrue(pending.exists())
+        path.write_bytes(original)
+        self.assertEqual(colab_runner.process_one_bundle(**args)[0], "failed")
+        self.assertTrue((self.sync_dir / "queue/running" / pending.name / "input.zip").exists())
+        summary = self.bridge.sync_colab_results(self.sync_dir)
+        self.assertEqual(summary["imported"][0]["status"], "failed")
+        self.assertIn("FileNotFoundError", Path(job["stdout_log"]).read_text())
 
-        self.bridge.ensure_sync_dirs(self.sync_dir)
-        ghost = self.sync_dir / "queue" / "running" / "sess-01__002-resurrected"
-        ghost.mkdir(parents=True)
-        (ghost / "execution_status.json").write_text(json.dumps({"phase": "running"}), encoding="utf-8")
+    def test_retry_rechecks_heartbeat_and_rejects_old_results(self):
+        from datetime import datetime, timezone
+        from unittest.mock import patch
+        _, job = self.seed_job("stale")
+        saved = self.bridge.export_job_to_colab(job, self.sync_dir)
+        name = saved["colab_bundle"]
+        pending = self.sync_dir / "queue/pending" / name
+        running = self.sync_dir / "queue/running" / name
+        pending.rename(running)
+        status = running / "execution_status.json"
+        def heartbeat(stamp):
+            status.write_text(json.dumps({"request_id": saved["execution_request_id"], "updated_at": stamp}))
+        heartbeat("2000-01-01T00:00:00+00:00")
+        result = self.bridge.sync_colab_results(self.sync_dir)
+        self.assertTrue(result["interrupted"])
+        heartbeat(datetime.now(timezone.utc).isoformat())
+        with self.assertRaises(ValueError):
+            self.bridge.retry_interrupted(saved, self.sync_dir)
+        heartbeat("2000-01-01T00:00:00+00:00")
+        req = self.bridge.make_request(job, None)
+        req["request_id"] = "b" * 32
+        with patch.object(self.bridge, "make_request", return_value=req):
+            new = self.bridge.retry_interrupted(saved, self.sync_dir)
+        self.assertNotEqual(name, new["colab_bundle"])
+        self.assertTrue((pending.parent / new["colab_bundle"] / "input.zip").exists())
+        with self.assertRaises(ValueError):
+            self.bridge.retry_interrupted(saved, self.sync_dir)
 
-        empty_ghost = self.sync_dir / "queue" / "running" / "old-session__999-empty"
-        empty_ghost.mkdir(parents=True)
+    def test_metadata_mismatch_does_not_block_other_results(self):
+        from app_core.colab_transfer import pack, read_marker, unpack
+        _, job = self.seed_job("bad")
+        bad = self.bridge.export_job_to_colab(job, self.sync_dir)
+        pending = self.make_result(bad)
+        done = self.sync_dir / "queue/done" / pending.name
+        work = self.tmp_path / "scratch" / "input"
+        work.parent.mkdir()
+        req = unpack(pending, read_marker(pending, "pending"), work)
+        (work / "execution_status.json").write_text(json.dumps({
+            "request_id": "old", "phase": "finished", "exit_code": 0}))
+        marker = pack(work, done / "result.zip", req, "done")
+        (done / "COLAB_READY.json").write_text(json.dumps(marker))
+        _, other = self.seed_job("good")
+        self.make_result(self.bridge.export_job_to_colab(other, self.sync_dir))
+        result = self.bridge.sync_colab_results(self.sync_dir)
+        self.assertTrue(result["errors"])
+        self.assertEqual([x["job_id"] for x in result["imported"]], ["good"])
+        self.assertTrue(done.exists())
+        self.assertEqual(self.db["sess-01", "bad"]["status"], "colab_pending")
 
-        summary = self.bridge.sync_colab_results(self.sync_dir, delete_after_import=True)
-        self.assertFalse(ghost.exists())
-        self.assertFalse(empty_ghost.exists())
-        self.assertEqual(sorted(summary["cleaned_running"]), ["old-session__999-empty", "sess-01__002-resurrected"])
-        self.assertEqual(self.bridge.colab_queue_counts(self.sync_dir)["running"], 0)
+    def test_child_failure_does_not_replay_parent(self):
+        from unittest.mock import patch
+        _, job = self.seed_job("parent")
+        self.make_result(self.bridge.export_job_to_colab(job, self.sync_dir))
+        _, child = self.seed_job("child", "so3lr-tauri")
+        with patch.object(sys.modules["app_core.additional_jobs"], "automatic_evaluation",
+                          return_value=child):
+            self.assertTrue(self.bridge.sync_colab_results(self.sync_dir)["errors"])
+            self.assertFalse(self.bridge.sync_colab_results(self.sync_dir)["errors"])
+        self.assertEqual(len(self.finalized_calls), 1)
+        self.assertEqual(self.db["sess-01", "child"]["status"], "failed")
+        self.assertEqual(self.db["sess-01", "parent"]["status"], "completed")
+
+    def test_retain_archive_on_output_validation_failure(self):
+        from unittest.mock import patch
+        _, job = self.seed_job("no-output")
+        saved = self.bridge.export_job_to_colab(job, self.sync_dir)
+        pending = self.make_result(saved)
+        with patch.object(self.bridge, "_finalize_imported_job", return_value=dict(saved, status="failed")):
+            result = self.bridge.sync_colab_results(self.sync_dir)
+        self.assertTrue(result["errors"])
+        self.assertTrue((self.sync_dir / "queue/done" / pending.name / "result.zip").is_file())
 
     def test_end_to_end_export_colab_runner_leaves_zero_running(self) -> None:
         import colab_runner
@@ -231,12 +347,16 @@ class ColabBridgeTestCase(unittest.TestCase):
             python_bin=Path(sys.executable),
         )
         self.assertEqual((stage_out, code), ("done", 0))
-        self.assertEqual(self.bridge.colab_queue_counts(self.sync_dir), {"pending": 0, "running": 0, "done": 1, "failed": 0})
+        self.assertEqual(self.bridge.colab_queue_counts(self.sync_dir), {"pending": 0, "running": 1, "done": 1, "failed": 0})
 
         summary = self.bridge.sync_colab_results(self.sync_dir, delete_after_import=True)
         self.assertEqual(len(summary["imported"]), 1)
         self.assertEqual(self.bridge.colab_queue_counts(self.sync_dir), {"pending": 0, "running": 0, "done": 0, "failed": 0})
         self.assertTrue((root / "run_output" / "refined.flag").is_file())
+        # Even if a sync client resurrects an old request, do not run it twice.
+        ready[0].mkdir()
+        (ready[0] / "COLAB_INPUT.json").write_text("{}")
+        self.assertEqual(colab_runner.find_ready_pending(self.sync_dir), [])
 
 
 if __name__ == "__main__":

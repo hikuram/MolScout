@@ -23,6 +23,7 @@ services:
       args:
         - CACHE_BUST=${CACHE_BUST:-1}
         - INSTALL_LEGACY_MLIP=${INSTALL_LEGACY_MLIP:-1}
+        - MOLSCOUT_COLAB_MODE=${MOLSCOUT_COLAB_MODE:-optional}
     container_name: molscout_app
     init: true
     restart: always
@@ -42,6 +43,7 @@ services:
       MOLSCOUT_CANCEL_GRACE_SECONDS: ${MOLSCOUT_CANCEL_GRACE_SECONDS:-15}
       MOLSCOUT_DISK_MAX_USED_PCT: ${MOLSCOUT_DISK_MAX_USED_PCT:-90}
       MOLSCOUT_DISK_MIN_FREE_GB: ${MOLSCOUT_DISK_MIN_FREE_GB:-5}
+      MOLSCOUT_COLAB_MODE: ${MOLSCOUT_COLAB_MODE:-optional}
       MOLSCOUT_COLAB_DIR: /opt/MolScout/colab_sync
     ports:
       - "8501:8501"

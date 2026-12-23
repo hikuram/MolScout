@@ -433,6 +433,9 @@ def render_recent_jobs() -> None:
         st.session_state[kind_key] = kind_options[0]
 
     status_options = ["completed", "running", "queued", "failed", "cancelled"]
+    from app_core.colab_bridge import colab_feature_enabled
+    if colab_feature_enabled():
+        status_options.extend(["colab_running", "colab_pending"])
     status_key = "data_recent_statuses"
     if status_key not in st.session_state:
         st.session_state[status_key] = ["completed"]

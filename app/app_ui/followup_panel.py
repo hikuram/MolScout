@@ -1,13 +1,12 @@
 """Shared Results / Chemiscope controls for reusing calculated structures."""
 from __future__ import annotations
 
-import os
 from pathlib import Path
 
 import streamlit as st
 
 from app_core.additional_jobs import source_configuration, stage_additional_job
-from app_core.additional_settings import MODELS
+from app_ui.colab_ui import evaluation_models, independent_workers
 from app_core.config import WORKFLOW_LABELS
 from app_core.followup import CAT_PRESETS, PATH_PRESETS, artifact_choices, inherited_values, prepare_followup
 from app_core.queue_manager import enqueue_job
@@ -66,7 +65,7 @@ def queue_followup(session, draft):
     v = draft["values"]
     files = [memory_file(*item) for item in draft["files"]]
     cross = {k: v[k] for k in views.CROSS_BACKEND_UI_DEFAULTS}
-    cross["cross_worker"] = os.environ.get("MOLSCOUT_EXECUTION_MODE") == "container"
+    cross["cross_worker"] = independent_workers()
     common = dict(session=session, draft=draft, source_mode=t("Follow-up"),
                   method=v["custom"] if v["method"] == "custom" else v["method"],
                   tblite_method=v["tblite"], note=draft["name"], module_settings=v,
@@ -133,8 +132,10 @@ def render_cross_submit(session):
     if not parent or parent.get("status") != "completed":
         st.error(t("Select a completed job."))
         return True
-    options = list(MODELS)
-    model = st.selectbox(t("Evaluation model"), options, index=options.index(info["model"]))
+    options = evaluation_models()
+    if info["model"] not in options:
+        st.warning(t("The previous evaluation model is unavailable. Select a supported model."))
+    model = st.selectbox(t("Evaluation model"), options, index=options.index(info["model"]) if info["model"] in options else 0)
     forces = st.checkbox(t("Export forces"))
     auxiliary = st.checkbox(t("Model-specific observables"), value=True)
     if queue_button(st.button, t("Add job to queue"), key, type="primary"):
@@ -155,7 +156,7 @@ def render_followup(session, job, *, preferred=(), frame=None):
     sid = session["session_id"]
     choices = list(dict.fromkeys([p for p in preferred if p in available] + available))
     prefix = f"follow_{sid}_{job['job_id']}_{choices[0]}_{frame}"
-    container = os.environ.get("MOLSCOUT_EXECUTION_MODE") == "container"
+    container = independent_workers()
     options = ["Geometry optimization", *PATH_PRESETS, "Single point", "CAT"]
     trajectories = [a for a in choices if Path(a).suffix.lower() in {".traj", ".extxyz"}] if container else []
     if trajectories:
@@ -166,7 +167,7 @@ def render_followup(session, job, *, preferred=(), frame=None):
         key = prefix + "_" + preset
         if preset == "Cross-backend evaluation":
             source = st.selectbox(t("Target trajectory"), trajectories, key=key + "_source")
-            model = st.selectbox(t("Evaluation model"), list(MODELS), key=key + "_model")
+            model = st.selectbox(t("Evaluation model"), evaluation_models(), key=key + "_model")
             st.caption(t("Fixed structures and electronic state. MLIP evaluations use vacuum."))
         else:
             if not preferred and preset in ("TS optimization", "TS optimization + IRC", "IRC from optimized TS"):

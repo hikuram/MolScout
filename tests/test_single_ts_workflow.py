@@ -413,3 +413,28 @@ def test_direct_irc_requires_explicit_opt_in(core):
     with pytest.raises(ValueError, match="exactly one"):
         core["process_local_maxima"]()
     assert not core["calls"]
+
+
+def test_fixed_atoms_vibrate_mobile_coordinates_only(core):
+    from ase.build import molecule
+    from ase.calculators.emt import EMT
+    from ase.constraints import FixAtoms
+    from ase.vibrations import Vibrations
+
+    atoms = molecule("H2O")
+    captured = []
+    core["g"].FIXED_ATOMS = [0]
+    core.update(read=lambda path: atoms, FixAtoms=FixAtoms, Vibrations=Vibrations,
+                make_calculator=lambda *args: EMT(), get_symmetry_info=lambda *args, **kw: ("nonlinear", 2, False),
+                generate_vibration_xyz=lambda img, result, i, **kw: captured.append(result))
+    load_functions(core, "core/molscout.py", {"vib_img"})
+    values, energy, correction = core["vib_img"]("water.xyz")
+    assert values == [None] * 6 and correction is None and np.isfinite(energy)
+    assert len(captured) == 3
+    spectrum = captured[0]
+    assert not spectrum.projected and len(spectrum.get_energies()) == 6
+    assert all(np.allclose(mode[0], 0) for mode in spectrum.modes_cart)
+    assert "thermochemistry skipped" in Path("water_vibsummary.txt").read_text()
+    core["g"].FIXED_ATOMS = [0, 1, 2]
+    assert core["vib_img"]("water.xyz")[2] is None
+    assert len(captured) == 3

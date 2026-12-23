@@ -170,6 +170,8 @@ PYTHONPATH=app:core python -m app_core.workflow_runner \
 - `docs/04_environment.md`: installation policy と確認済み package versions
 - `app/README.ja.md`: Streamlit application の詳細動作と利用上の注意
 
+Google Driveを介したGUIとColab GPUの連携については [導入・実機確認手順](README_COLAB_BRIDGE.md) を参照してください。
+
 Colab example は `colab_notebook_example.ipynb`（English）と `colab_notebook_example_ja.ipynb`（日本語補助）を用意しています。
 
 ## License

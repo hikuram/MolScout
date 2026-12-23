@@ -221,6 +221,8 @@ PYTHONPATH=app:core python -m app_core.workflow_runner \
 - `docs/04_environment.md`: installation policy and verified package versions
 - `app/README.md`: detailed Streamlit application behavior and usage notes
 
+For the GUI and Google Drive GPU runner, see [Colab setup, migration and checks](README_COLAB_BRIDGE.md) (Japanese).
+
 Japanese versions are available under `docs/ja/`. The Colab example is available in English as `colab_notebook_example.ipynb` and in Japanese-assisted form as `colab_notebook_example_ja.ipynb`.
 
 ## License

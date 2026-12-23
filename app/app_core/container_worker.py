@@ -9,6 +9,25 @@ from .worker_contract import REQUEST, atomic_json, read_json, worker_args
 from .workflow_runner import run_workflow
 
 
+def validate_colab_profiles(root, args, config):
+    if args.workflow == "Figure refresh only":
+        return
+    levels = [args.method]
+    if config.get("REFINE_ENERGY_ON", args.refine):
+        levels.append(config.get("REFINE_CALC_TYPE", "pyscf_high"))
+    profiles = tuple(k for k in ("pyscf", "pyscf_high") if k in levels)
+    if profiles:
+        from input_validation import split_issues, validate_pyscf_config_for_save
+        path = root / "pyscf_config.json"
+        settings = read_json(path)
+        errors, warnings = split_issues(validate_pyscf_config_for_save(settings, profiles=profiles))
+        for warning in warnings:
+            print(warning)
+        if errors:
+            raise ValueError("\n".join(errors))
+        atomic_json(path, settings)
+
+
 def main():
     root = Path(sys.argv[1]).resolve()
     request = read_json(root / REQUEST)
@@ -16,6 +35,8 @@ def main():
     if request['worker'] != os.environ.get('MOLSCOUT_WORKER_KIND'):
         raise RuntimeError('Wrong worker image for requested method')
     config = read_json(args.config) if args.config else {}
+    if os.environ.get("MOLSCOUT_COLAB_RUNNER") == "1":
+        validate_colab_profiles(root, args, config)
     if request.get('schema_version', 1) >= 3:
         # Save the exact VIB/refinement geometries and the thermal correction for
         # subsequent main-environment or manually submitted evaluation stages.

@@ -65,8 +65,7 @@ def run_app(language: str = "en") -> None:
             database_mode=database_mode,
             sessions=database_sessions,
         )
-
-    render_colab_sidebar()
+        render_colab_sidebar()
     if database_mode:
         render_database_sidebar(database_sessions)
     else:

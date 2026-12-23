@@ -13,6 +13,7 @@ from app_core.colab_bridge import (
     ensure_sync_dirs,
     set_colab_export_target,
     sync_colab_results,
+    retry_interrupted,
 )
 from app_ui.i18n import t
 
@@ -30,6 +31,19 @@ def is_colab_mode() -> bool:
     if mode == "only":
         return True
     return bool(st.session_state.get(COLAB_ENABLED_KEY, False))
+
+
+def independent_workers() -> bool:
+    import os
+    return is_colab_mode() or os.environ.get("MOLSCOUT_EXECUTION_MODE") == "container"
+
+
+def evaluation_models() -> list[str]:
+    from app_core.additional_settings import MODELS
+    from app_core.colab_bridge import COLAB_SUPPORTED_UI_METHODS
+    if not is_colab_mode():
+        return list(MODELS)
+    return [name for name, (method, _) in MODELS.items() if method in COLAB_SUPPORTED_UI_METHODS]
 
 
 def colab_sync_dir_value() -> str:
@@ -154,12 +168,28 @@ def render_colab_sidebar() -> None:
             imported = last.get("imported") or []
             errors = last.get("errors") or []
             if imported:
-                st.success(f"Imported {len(imported)} job(s) and cleaned Drive.")
+                st.success(f"Imported {len(imported)} job(s).")
+            if last.get("in_progress"):
+                st.caption(t("Waiting for complete Drive files.") + f" ({len(last['in_progress'])})")
+            if last.get("orphaned"):
+                st.warning(t("Unmatched Colab results were kept on Drive.") + " " + ", ".join(last["orphaned"]))
             for err in errors:
                 st.warning(err)
 
 
-def render_colab_queue_panel(session_id: str) -> None:
-    """Backward-compatible hook (active Colab jobs are now integrated into the Shared Queue table)."""
-    del session_id
-    return None
+def render_colab_queue_panel(session_id: str, jobs: list[dict]) -> None:
+    if not session_id or not is_colab_mode():
+        return
+    for job in jobs:
+        if job.get("session_id") != session_id or job.get("status") != "colab_running" or not job.get("colab_stale"):
+            continue
+        key = job["execution_request_id"]
+        st.warning(f"{job['job_id']} · " + t("No Colab heartbeat for over 10 minutes. Check the runtime and Drive sync."))
+        confirmed = st.checkbox(t("I confirmed the old runtime stopped and no results are uploading."), key=f"stop_{key}")
+        if st.button(t("Retry interrupted Colab job"), key=f"retry_{key}", disabled=not confirmed):
+            try:
+                retry_interrupted(job, colab_sync_dir_value())
+            except Exception as exc:
+                st.error(str(exc))
+            else:
+                st.rerun()

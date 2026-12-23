@@ -250,6 +250,13 @@ def render_compact_job_table(
         return
 
     show_exec = colab_mode() != "off" or any(exec_chip_label(j) == "Colab" for j in jobs)
+    # A rerun can prepend a newly finished job before processing a button click.
+    # Resolve the row against what the browser actually displayed.
+    snapshot_key = f"_{table_key}_targets"
+    displayed = st.session_state.get(snapshot_key, [])
+    st.session_state[snapshot_key] = [
+        {k: item.get(k) for k in ("session_id", "job_id", "status")} for item in jobs
+    ]
     res_btn_key = f"{table_key}_res_btn"
     chemi_btn_key = f"{table_key}_chemi_btn"
     res_btn_col = _build_button_column(t("Results"), key=res_btn_key)
@@ -333,8 +340,8 @@ def render_compact_job_table(
 
     if use_button_column:
         res_row = _extract_clicked_row(st.session_state.get(res_btn_key))
-        if res_row is not None and 0 <= res_row < len(jobs):
-            target = jobs[res_row]
+        if res_row is not None and 0 <= res_row < len(displayed):
+            target = displayed[res_row]
             open_in_database_page(
                 "app_pages/results.py",
                 str(target["session_id"]),
@@ -342,8 +349,8 @@ def render_compact_job_table(
             )
         if show_chemiscope:
             chemi_row = _extract_clicked_row(st.session_state.get(chemi_btn_key))
-            if chemi_row is not None and 0 <= chemi_row < len(jobs):
-                target = jobs[chemi_row]
+            if chemi_row is not None and 0 <= chemi_row < len(displayed):
+                target = displayed[chemi_row]
                 if str(target.get("status") or "") == "completed":
                     open_in_database_page(
                         "app_pages/chemiscope.py",

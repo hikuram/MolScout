@@ -190,6 +190,12 @@ class ColabModesAndJobTablesTestCase(unittest.TestCase):
                 "notes": "",
             },
         ]
+        self.jt.render_compact_job_table(
+            jobs, table_key="recent_tbl", time_field="finished_at", time_label="Finished",
+            alt="Recently finished jobs", format_time=str, show_chemiscope=True)
+        # A new job replaces row 0 before the next rerun handles the old click.
+        jobs[0] = dict(jobs[0], job_id="003-new")
+        self.st_calls.clear()
         # Simulate user clicking Chemiscope button on row 0
         self.fake_st.session_state["recent_tbl_chemi_btn"] = SimpleNamespace(row=0, label=":material/animation: Chemiscope")
         self.jt.render_compact_job_table(
@@ -208,7 +214,8 @@ class ColabModesAndJobTablesTestCase(unittest.TestCase):
         self.assertEqual(list(df["exec"]), [["Colab"], ["Local"]])
         self.assertEqual(list(df["workflow"]), [["I", "T", "R", "V", "E"], ["I"]])
         self.assertIsNotNone(df["chemiscope"].iloc[0])
-        self.assertIsNone(df["chemiscope"].iloc[1])
+        import pandas as pd
+        self.assertTrue(pd.isna(df["chemiscope"].iloc[1]))
         self.assertTrue(kw["hide_index"])
         self.assertEqual(self.opened, [("app_pages/chemiscope.py", "sess-1", ["001-lite-workflow"])])
 

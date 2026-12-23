@@ -416,6 +416,7 @@ def format_vib_summary(analysis: VibrationalAnalysisResult) -> str:
     else:
         lines.append("Vibrational analysis summary (unprojected Cartesian modes)")
         reason = analysis.skip_reason or "not applicable"
+        lines.append("Free-molecule TS classification and thermochemistry skipped.")
         lines.append(f"Projection : skipped ({reason}; {n_modes} raw modes)")
 
     if analysis.gradient_diag is not None:

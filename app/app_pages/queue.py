@@ -7,8 +7,6 @@ from pathlib import Path
 import streamlit as st
 
 from app_core.job_runner import molscout_log_candidates
-from app_core.queue_manager import sync_queue_state
-from app_core.session_manager import get_job
 from app_core.utils import tail_text
 from app_ui.i18n import t
 from app_ui.log_viewer import render_log_viewer
@@ -27,35 +25,38 @@ st.caption(t("View the shared queue, recently finished jobs, and the selected se
 session = get_selected_session()
 selected_session_id = str(session["session_id"]) if session else ""
 
-render_queue_panel()
-render_colab_queue_panel(selected_session_id)
+queue_jobs = render_queue_panel()
+render_colab_queue_panel(selected_session_id, queue_jobs)
 
 st.divider()
 render_recent_finished_panel(selected_session_id)
 
 st.divider()
-st.markdown("### :material/terminal: Running Logs (molscout.log)")
-queue_state = sync_queue_state()
-running_items = [item for item in queue_state["jobs"] if item["status"] == "running"]
-if not running_items:
+st.markdown("### :material/terminal: Running Logs")
+running_jobs = [job for job in queue_jobs if job["status"] in {"running", "colab_running"}]
+if not running_jobs:
     st.caption(t("No job is currently running."))
-else:
-    for item in running_items:
-        job = get_job(item["session_id"], item["job_id"])
-        if not job:
+for job in running_jobs:
+    st.markdown(f"**Job ID:** `{job['job_id']}` (Session: `{job['session_id']}`)")
+    if job["status"] == "colab_running":
+        log_path = Path(job["stdout_log"])
+        if not log_path.is_file():
+            st.caption(t("Waiting for the Colab log."))
             continue
-        st.markdown(f"**Job ID:** `{job['job_id']}` (Session: `{item['session_id']}`)")
-        output_dir = Path(job.get("output_dir", ""))
-        log_path = next((path for path in molscout_log_candidates(output_dir) if path.exists()), None)
-        if log_path:
-            st.caption(f"log file: `{log_path.relative_to(output_dir)}`")
-            render_log_viewer(
-                tail_text(log_path, max_lines=500) or "(empty file)",
-                key=f"queue_running_log_{job['job_id']}",
-                height=300,
-            )
-        else:
+        label = log_path.name
+    else:
+        output_dir = Path(job["output_dir"])
+        log_path = next((p for p in molscout_log_candidates(output_dir) if p.is_file()), None)
+        if log_path is None:
             st.caption(t("molscout.log has not been generated yet."))
+            continue
+        label = log_path.relative_to(output_dir)
+    st.caption(f"log file: `{label}`")
+    render_log_viewer(
+        tail_text(log_path, max_lines=500) or "(empty file)",
+        key=f"queue_running_log_{job['session_id']}_{job['job_id']}",
+        height=300,
+    )
 
 st.divider()
 st.markdown(t("### :material/group_work: Selected session"))

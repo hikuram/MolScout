@@ -36,7 +36,8 @@ from app_core.session_manager import (
 )
 from app_ui.i18n import t
 from app_ui.sidebar import get_selected_session
-from app_ui.colab_ui import render_colab_submit_banner
+from app_ui.colab_ui import is_colab_mode, render_colab_submit_banner
+from app_core.colab_bridge import validate_colab_method
 from app_ui.views import (
     copy_source_file,
     ensure_worker_running,
@@ -585,6 +586,13 @@ if not errors:
     except Exception as exc:
         errors.append(f"Input validation failed: {exc}")
 
+if is_colab_mode():
+    try:
+        validate_colab_method(str(config.get("CALC_TYPE", "orbmol")), config)
+    except ValueError as exc:
+        errors.append(str(exc))
+if config.get("FIXED_ATOMS") and config.get("VIB_ON"):
+    validation_warnings.append(t("Fixed atoms are excluded from displacements. Free-molecule thermochemistry will be skipped."))
 if errors:
     for message in errors:
         st.error(message)
@@ -762,6 +770,10 @@ manifest_path = write_job_manifest(
 job["manifest_path"] = str(manifest_path)
 
 save_job(job)
-enqueue_job(job)
+try:
+    enqueue_job(job)
+except ValueError as exc:
+    st.error(str(exc))
+    st.stop()
 ensure_worker_running()
 st.success(f"Job `{job['job_id']}` was added to the queue.")
