@@ -15,7 +15,9 @@ from typing import Any
 import pandas as pd
 import streamlit as st
 
-from app_core.backend_settings import method_display, workflow_display
+from app_core.backend_settings import method_display
+from app_core.presets import step_tokens as workflow_chip_tokens
+from app_ui.badges import STEP_COLORS
 from app_core.colab_bridge import COLAB_ACTIVE_STATUSES, colab_mode
 from app_ui.i18n import t
 
@@ -52,9 +54,6 @@ STATUS_COLORS = [
     "gray",
 ]
 
-WORKFLOW_CHIP_OPTIONS = ["I", "T", "R", "V", "E", "CAT", "SPC", "ER", "FIG"]
-WORKFLOW_CHIP_COLORS = ["blue", "blue", "blue", "blue", "orange", "gray", "violet", "orange", "gray"]
-
 EXEC_OPTIONS = ["Local", "Colab"]
 EXEC_COLORS = ["gray", "violet"]
 
@@ -70,47 +69,6 @@ def exec_chip_label(job: Mapping[str, object]) -> str:
     if mode == "colab" or status in COLAB_ACTIVE_STATUSES or job.get("colab_exported_at"):
         return "Colab"
     return "Local"
-
-
-def workflow_chip_tokens(job: Mapping[str, object]) -> list[str]:
-    """Return compact badge tokens matching badges.py color semantics."""
-    name = str(job.get("workflow") or job.get("name") or "").strip()
-    if name == "Single-point Evaluation":
-        return ["SPC"]
-    if name == "Energy Refinement":
-        return ["ER"]
-    if name == "Figure refresh only":
-        return ["FIG"]
-
-    steps = job.get("workflow_steps")
-    if isinstance(steps, Mapping) and steps:
-        overrides = job.get("config_overrides") or {}
-        is_cat = (
-            name == "Concatenation & Batch"
-            or (isinstance(overrides, Mapping) and overrides.get("INIT_PATH_METHOD") == "CAT")
-        )
-        if is_cat:
-            tokens = ["CAT"]
-            for code, key in (("V", "vib"), ("E", "refine")):
-                if steps.get(key):
-                    tokens.append(code)
-            return tokens
-        tokens = [
-            code
-            for code, key in (
-                ("I", "initial_path"),
-                ("T", "ts_opt"),
-                ("R", "irc"),
-                ("V", "vib"),
-                ("E", "refine"),
-            )
-            if steps.get(key)
-        ]
-        if tokens:
-            return tokens
-
-    fallback = workflow_display(job)
-    return [fallback] if fallback and fallback != "-" else []
 
 
 def _supports_param(fn: Any, name: str) -> bool:
@@ -136,7 +94,7 @@ def _build_multiselect_column(
     *,
     options: list[str] | None = None,
     color: str | list[str] | None = "auto",
-    width: str | None = None,
+    width: str | int | None = None,
 ):
     col_cls = getattr(st.column_config, "MultiselectColumn", None)
     if col_cls is None:
@@ -289,10 +247,10 @@ def render_compact_job_table(
             width="small",
         ),
         "workflow": _build_multiselect_column(
-            "Workflow",
-            options=WORKFLOW_CHIP_OPTIONS,
-            color=WORKFLOW_CHIP_COLORS,
-            width="small",
+            "Steps",
+            options=list(STEP_COLORS),
+            color=list(STEP_COLORS.values()),
+            width=180,
         ),
         "session": st.column_config.TextColumn("Session"),
         "time": st.column_config.TextColumn(time_label, width="small"),

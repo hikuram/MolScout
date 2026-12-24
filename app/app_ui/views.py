@@ -34,6 +34,10 @@ from app_core.archive_manager import (
     build_selected_jobs_archive,
     build_session_archive,
 )
+from app_core.presets import (
+    DEFAULT_PRESET, PRESETS, PRESET_STEPS as WORKFLOW_PRESET_STEPS,
+    STEP_FIELDS as WORKFLOW_STEP_FIELDS,
+)
 from app_core.config import (
     DEFAULT_ALPB_SOLVENT,
     DEFAULT_ORBMOL_VERSION,
@@ -159,59 +163,8 @@ def format_worker_log_time(text: str) -> str:
 
     return ISO_TIMESTAMP_RE.sub(replace_match, text)
 
-WORKFLOW_DISPLAY_LABELS = {
-    "Lite workflow": t('Lite workflow (no refine)'),
-    "Full workflow": t('Full workflow (all stages)'),
-    "IRC workflow only": "IRC workflow only",
-    "VIB workflow only": "VIB workflow only",
-    "Figure refresh only": "Figure refresh only",
-}
+WORKFLOW_DISPLAY_LABELS = {name: spec[0] for name, spec in PRESETS.items()}
 
-WORKFLOW_STEP_FIELDS = {
-    "initial_path": "Initial Path",
-    "ts_opt": "TS Opt",
-    "irc": "IRC",
-    "vib": "Vib & Thermo",
-    "refine": "Energy Refine",
-}
-
-WORKFLOW_PRESET_STEPS = {
-    "Lite workflow": {
-        "initial_path": True,
-        "ts_opt": True,
-        "irc": True,
-        "vib": True,
-        "refine": False,
-    },
-    "Full workflow": {
-        "initial_path": True,
-        "ts_opt": True,
-        "irc": True,
-        "vib": True,
-        "refine": True,
-    },
-    "IRC workflow only": {
-        "initial_path": False,
-        "ts_opt": True,
-        "irc": True,
-        "vib": False,
-        "refine": False,
-    },
-    "VIB workflow only": {
-        "initial_path": False,
-        "ts_opt": False,
-        "irc": False,
-        "vib": True,
-        "refine": False,
-    },
-    "Figure refresh only": {
-        "initial_path": False,
-        "ts_opt": False,
-        "irc": False,
-        "vib": False,
-        "refine": False,
-    },
-}
 
 SUBMIT_DEFAULTS_KEY = "submit_defaults"
 PATH_SUBMIT_SECTION = "path_search"
@@ -269,10 +222,10 @@ METHOD_DEFAULTS = {
 }
 
 PATH_SUBMIT_DEFAULTS = {
-    "preset": next(iter(WORKFLOW_LABELS)),
+    "preset": DEFAULT_PRESET,
     **INITIAL_PATH_DEFAULTS,
     **METHOD_DEFAULTS,
-    **{f"workflow_step_{name}": value for name, value in WORKFLOW_PRESET_STEPS[next(iter(WORKFLOW_LABELS))].items()},
+    **{f"workflow_step_{name}": value for name, value in WORKFLOW_PRESET_STEPS[DEFAULT_PRESET].items()},
     "charge": 0,
     "mult": 1,
     "temp": 298.15,
@@ -413,6 +366,8 @@ def sync_workflow_step_state(session_id: str, preset: str, mode: str) -> None:
     defaults = workflow_step_defaults(preset, mode)
     tracker_key = f"{session_id}_workflow_step_preset_applied"
     preset_changed = st.session_state.get(tracker_key) != preset
+    if preset_changed or f"{session_id}_from_ts" not in st.session_state:
+        st.session_state[f"{session_id}_from_ts"] = preset == "IRC"
     for step_name, default_value in defaults.items():
         key = workflow_step_key(session_id, step_name)
         if preset_changed or key not in st.session_state:
@@ -452,10 +407,15 @@ def reset_initial_path_detail_settings(prefix: str) -> None:
 
 def sync_workflow_dependent_state(session_id: str, preset: str) -> None:
     tracker_key = f"{session_id}_workflow_dependent_preset_applied"
-    if st.session_state.get(tracker_key) == preset:
+    previous = st.session_state.get(tracker_key)
+    if previous == preset:
         return
 
-    if st.session_state.get(f"{session_id}_followup"):
+    # Switching steps with the same input should preserve the selected model and solvent.
+    same_input = previous in WORKFLOW_LABELS and (
+        WORKFLOW_LABELS[previous]["input_mode"] == WORKFLOW_LABELS[preset]["input_mode"]
+    )
+    if same_input or st.session_state.get(f"{session_id}_followup"):
         st.session_state[tracker_key] = preset
         return
     path_prefix = f"{session_id}_path"
@@ -1856,7 +1816,7 @@ def render_method_live_controls(
     return method, str(orbmol_version), str(alpb_solvent), is_orbmol and alpb_solvent != "None"
 
 
-@st.dialog("Workflow structure preview")
+@st.dialog("Step preview")
 def render_workflow_preview_dialog(
     *,
     preset: str,
@@ -2818,7 +2778,7 @@ def render_queue_panel() -> list[dict]:
         return []
 
     st.caption(
-        t("Workflow badges: I = Initial Path, T = TSopt, R = IRC, V = Vib/Thermo, E = Energy Refine.")
+        t("Steps: I = Path, T = TS Opt, R = IRC, V = Vib, E = Refine, - = Off.")
     )
     render_compact_job_table(
         queue_jobs,
@@ -2968,19 +2928,7 @@ def render_job_detail(
                 + (f" | {job['status_message']}" if job.get("status_message") else "")
             )
 
-        selected_steps = [
-            label
-            for key, label in [
-                ("initial_path", "Initial Path"),
-                ("ts_opt", "TS Opt"),
-                ("irc", "IRC"),
-                ("vib", "Vib & Thermo"),
-                ("refine", "Energy Refine"),
-            ]
-            if job.get("workflow_steps", {}).get(key)
-        ]
-        if selected_steps:
-            st.caption("Steps: " + ", ".join(selected_steps))
+        st.caption(f"Steps: {workflow_display(job)}")
         st.caption(
             f"Thermo temperature: {job.get('temperature', 298.15):.2f} K | "
             f"Multiplicity: {job.get('mult', 1)} | "
@@ -3424,7 +3372,7 @@ def render_job_submission(session: dict) -> None:
         force=path_reset_applied,
     )
     if path_reset_applied:
-        st.session_state[f"{session_id}_from_ts"] = False
+        st.session_state[f"{session_id}_from_ts"] = path_defaults["preset"] == "IRC"
         for key in list(st.session_state.keys()):
             if key.startswith(f"{session_id}_additional_primary_") or key in {
                 f"{session_id}_extra_orbmol_version", f"{session_id}_extra_tauri_size", f"{session_id}_extra_upet_size"
@@ -3433,23 +3381,23 @@ def render_job_submission(session: dict) -> None:
     if path_reset_applied or not path_was_initialized:
         sync_submit_default_trackers(session_id, str(path_defaults["preset"]))
 
-    st.markdown("## :material/add_circle: New Path Search")
+    st.markdown("## :material/add_circle: Path / TS")
     if path_reset_applied:
         st.success(t('Restored the session default settings.'))
     
-    st.markdown(t('#### Workflow and input source settings'))
+    st.markdown(t('#### Preset and input source'))
     selector_cols = st.columns([1, 1.2])
     workflow_key = f"{session_id}_preset"
     source_key = f"{session_id}_source_mode"
     
     with selector_cols[0]:
         preset = st.selectbox(
-            "Workflow preset", list(WORKFLOW_LABELS), key=workflow_key,
+            "Preset", list(WORKFLOW_LABELS), key=workflow_key,
             on_change=guard_change, args=(session_id, workflow_key, st.session_state[workflow_key]),
             format_func=lambda value: WORKFLOW_DISPLAY_LABELS.get(value, value),
         )
         if st.session_state.get(f"{session_id}_followup"):
-            st.caption(t("Check the selected workflow steps below."))
+            st.caption(t("Check the selected steps below."))
         else:
             st.caption(t(WORKFLOW_LABELS[preset]["help"]))
         
@@ -3680,7 +3628,7 @@ def render_job_submission(session: dict) -> None:
 
     with st.form(f"new_job_{session_id}", border=True):
         
-        st.markdown("**3. Workflow Steps**")
+        st.markdown("**3. Steps**")
         if preset == "Figure refresh only":
             do_path = do_ts = do_irc = do_vib = do_refine = False
             st.info(t('Figure refresh only redraws plots from an existing trajectory and CSV. Calculation stages are not run.'), icon=":material/info:")
@@ -3754,7 +3702,7 @@ def render_job_submission(session: dict) -> None:
         tauri_export_aux = st.checkbox(t("Export Tauri observables (selected trajectories, extxyz + CSV)"),
             key=aux_key, disabled=method != "so3lr-tauri" and "so3lr-tauri" not in additional_methods, **widget_default_kwargs(aux_key, value=True))
 
-        st.markdown("**6. Extra Workflow Options**")
+        st.markdown("**6. Extra Options**")
         extra_cols = st.columns(3)
         if refine_input_key not in st.session_state:
             st.session_state[refine_input_key] = mode == "reactant_product" and init_path_method != "SCAN"
@@ -3794,7 +3742,7 @@ def render_job_submission(session: dict) -> None:
         with st.container(horizontal=True, horizontal_alignment="right"):
             reset_defaults_pressed = st.form_submit_button(t('Reset'), icon=":material/restart_alt:")
             save_defaults_pressed = st.form_submit_button(t('Set as session default'), icon=":material/save:")
-            preview_pressed = st.form_submit_button(t('Preview workflow structure'), icon=":material/account_tree:")
+            preview_pressed = st.form_submit_button(t('Preview steps'), icon=":material/account_tree:")
             submitted = queue_button(st.form_submit_button, t('Add job to queue'), session_id + '_path', type="primary", icon=":material/queue:")
 
     if reset_defaults_pressed:
@@ -4418,8 +4366,8 @@ def render_concat_submission(session: dict) -> None:
         do_vib_key = f"{session_id}_cat_do_vib"
         do_refine_key = f"{session_id}_cat_do_refine"
         do_opt = step_cols[0].checkbox("structure optimization", disabled=bool(chain_settings), key=do_opt_key, **widget_default_kwargs(do_opt_key, value=False))
-        do_vib = step_cols[1].checkbox("Vib & Thermo", key=do_vib_key, **widget_default_kwargs(do_vib_key, value=False))
-        do_refine = step_cols[2].checkbox("Energy Refine", key=do_refine_key, **widget_default_kwargs(do_refine_key, value=False))
+        do_vib = step_cols[1].checkbox("Vib", key=do_vib_key, **widget_default_kwargs(do_vib_key, value=False))
+        do_refine = step_cols[2].checkbox("Refine", key=do_refine_key, **widget_default_kwargs(do_refine_key, value=False))
         
         st.markdown("**3. Parameters**")
         with st.container(border=True):
@@ -4459,7 +4407,7 @@ def render_concat_submission(session: dict) -> None:
         tauri_export_aux = st.checkbox(t("Export Tauri observables (selected trajectories, extxyz + CSV)"),
             key=aux_key, disabled=method != "so3lr-tauri", **widget_default_kwargs(aux_key, value=True))
 
-        st.markdown("**5. Extra Workflow Options**")
+        st.markdown("**5. Extra Options**")
         extra_cols = st.columns(3)
         save_fig_key = f"{session_id}_cat_savefig"
         save_fig_on = extra_cols[0].checkbox(
@@ -4480,7 +4428,7 @@ def render_concat_submission(session: dict) -> None:
         with st.container(horizontal=True, horizontal_alignment="right"):
             reset_defaults_pressed = st.form_submit_button(t('Reset'), icon=":material/restart_alt:")
             save_defaults_pressed = st.form_submit_button(t('Set as session default'), icon=":material/save:")
-            preview_pressed = st.form_submit_button(t('Preview workflow structure'), icon=":material/account_tree:")
+            preview_pressed = st.form_submit_button(t('Preview steps'), icon=":material/account_tree:")
             check_chain = chain_settings and st.form_submit_button(t("Preview IRC junctions"))
             submitted = queue_button(st.form_submit_button, t('Add job to queue'), session_id + '_cat', type="primary", icon=":material/queue:")
 
@@ -4882,7 +4830,7 @@ def render_session_jobs(session: dict) -> None:
     display_df["workflow"] = [workflow_display(job) for job in jobs]
     display_df.insert(1, "method", [method_display(job) for job in jobs])
     display_df["source"] = [job.get("source_job_id") or job.get("parent_job_id") or "-" for job in jobs]
-    st.caption("Workflow: I = Initial Path, T = TSopt, R = IRC, V = Vibration/Thermo, E = Energy Refinement; - = disabled")
+    st.caption(t("Steps: I = Path, T = TS Opt, R = IRC, V = Vib, E = Refine, - = Off."))
     display_df["created_at"] = display_df["created_at"].map(format_app_time)
 
     st.markdown(t('### Select jobs to inspect'))
@@ -4901,7 +4849,7 @@ def render_session_jobs(session: dict) -> None:
         column_config={
             "job_id": "Job ID",
             "method": "Method",
-            "workflow": "Workflow",
+            "workflow": "Steps",
             "source": "Source",
             "status": "Status",
             "created_at": "Created",
@@ -5041,7 +4989,7 @@ def render_artifact_evaluation(job: dict) -> None:
     if related:
         with st.expander("Additional calculation results", expanded=False):
             st.dataframe(pd.DataFrame([{"Job ID": item['job_id'], "Method": method_display(item),
-                "Workflow": workflow_display(item), "Artifact": item.get('source_artifact'), "Status": item['status']}
+                "Steps": workflow_display(item), "Artifact": item.get('source_artifact'), "Status": item['status']}
                 for item in related]), hide_index=True)
             # Comparison is only defined within the very same source series.
             completed = [item for item in related if item['status'] == 'completed']

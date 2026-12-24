@@ -193,6 +193,25 @@ podman compose exec molscout \
 
 New jobs are indexed automatically during finalization. The Streamlit `Data` page provides cross-session search, manual rescanning, and diagnostics for missing files, unregistered files, and orphaned directories. Rescanning and diagnostics do not delete or move files.
 
+### Submit presets and job IDs (Phase 6.3)
+
+**Path / TS** defaults to Standard (formerly Lite). Steps reflect the submitted Path, TS Opt, IRC, Vib and Refine settings in that order. A hyphen marks a disabled step. For IRC alone, supply one optimized transition state.
+
+| Preset | Steps |
+| --- | --- |
+| Path only | `I----` |
+| Standard | `ITRV-` |
+| Full | `ITRVE` |
+| TS Opt | `-T---` |
+| TS Opt + IRC | `-TR--` |
+| IRC | `--R--` |
+| Vib | `---V-` |
+| Replot | `FIG` |
+
+**CAT / Batch** shows Vib and Refine in the last two positions (e.g. `CATV-`). Standalone single-point evaluations use `SPC` and energy refinements use `ER`.
+
+New jobs, including automatic cross-evaluations, share one sequence per session (`001`, `002`, …, `1000`). Existing IDs stay intact and numbering continues above the highest existing number. Deleted IDs stay reserved. Failed submissions can leave gaps.
+
 ## Running the core workflow directly
 
 For command-line operation, the reactant/product workflow can be launched directly:

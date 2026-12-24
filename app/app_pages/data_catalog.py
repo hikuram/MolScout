@@ -123,7 +123,7 @@ def render_catalog() -> None:
             "job": item.get("job_id") or "-",
             "status": item.get("job_status") or "-",
             "Job Note": item.get("job_notes") or "",
-            "workflow": item.get("workflow") or "-",
+            "Steps": workflow_display(item),
             "method": item.get("method") or "-",
             "type": item["artifact_type"],
             "role": item["artifact_role"],
@@ -184,7 +184,7 @@ def render_catalog() -> None:
             info_col, results_col, chemiscope_col = st.columns([2.4, 1, 1])
             note = str(item.get("job_notes") or "")
             info_col.markdown(
-                f"`{job_id}`  \n{session_id} | {item.get('workflow') or '-'} | {item.get('job_status') or '-'}"
+                f"`{job_id}`  \n{session_id} | {workflow_display(item)} | {item.get('job_status') or '-'}"
                 + (f"  \nJob Note: {note}" if note else "")
             )
             results_url = database_page_url("results", session_id, job_id)
@@ -521,7 +521,7 @@ def render_recent_jobs() -> None:
             "Job ID": str(item.get("job_id") or "-"),
             "Status": str(item.get("status") or "-"),
             "Method": method_display(item),
-            "Workflow": workflow_display(item),
+            "Steps": workflow_display(item),
             "Source": str(item.get("source_job_id") or item.get("parent_job_id") or "-"),
             "Owner": str(item.get("owner_label") or "anonymous"),
             "Job Note": str(item.get("notes") or ""),
@@ -541,8 +541,8 @@ def render_recent_jobs() -> None:
         selection_mode="multi-row",
         key=f"data_recent_jobs_table_{sig}",
         column_config={
-            "Workflow": st.column_config.TextColumn(
-                "Workflow",
+            "Steps": st.column_config.TextColumn(
+                "Steps",
                 width="small",
                 help="I=Initial Path, T=TSopt, R=IRC, V=Vibration/Thermo, E=Energy Refine; -=off",
             ),

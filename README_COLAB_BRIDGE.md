@@ -1,10 +1,14 @@
-# MolScout Colab 連携 － Phase 6.1 / 6.2
+# MolScout Colab 連携 － Phase 6.3
+
+## Phase 6.2 からの更新
+
+GUI、Colab Notebook、使用するローカルWorkerとDispatcherを同じ版にそろえてください。既存のセッション、ジョブID、結果フォルダはそのまま利用できます。初回起動時にPostgreSQLにセッション別の採番テーブルが追加されます。Phase 6.2 からの更新で同期フォルダの形式は変わりません。
 
 ## 旧版からの切り替え
 
 1. 旧GUIと旧Runnerで待機中・実行中の依頼を終え、結果を取り込みます。未回収データがあるときは同期フォルダを保管してください。旧形式のフォルダを新形式に自動変換する機能はありません。
 2. 旧Runnerを止め、GUIとNotebookを同じ版に更新します。既存のローカル `data/` と PostgreSQL ボリュームはそのまま利用します。今回のZIPには設定変更を適用済みです。
-3. 配布ZIP `MolScout-colab-phase6.2.zip` を展開せず、Google Drive の `MyDrive/MolScout_Colab/` 直下にも置きます。名前や保存先を変更する場合はNotebookの `SOURCE_ZIP` と `DRIVE_ROOT` を合わせます。計算対象を含むローカル作業ディレクトリ全体のアップロードは不要です。
+3. 配布ZIP `MolScout-colab-phase6.3.zip` を展開せず、Google Drive の `MyDrive/MolScout_Colab/` 直下にも置きます。名前や保存先を変更する場合はNotebookの `SOURCE_ZIP` と `DRIVE_ROOT` を合わせます。計算対象を含むローカル作業ディレクトリ全体のアップロードは不要です。
 4. GUI側では、同じフォルダを読み書きできるローカルパスとしてマウントします。同期の完了を確認してください。Colab専用構成の例を示します。
 
 ```bash

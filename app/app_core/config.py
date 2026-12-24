@@ -6,6 +6,7 @@ import importlib.util
 from pathlib import Path
 
 from .paths import CORE_DIR
+from .presets import PRESETS
 
 
 APP_VERSION = "0.4.7"
@@ -23,32 +24,10 @@ def _load_core_default(name: str, fallback):
         return fallback
     return getattr(module, name, fallback)
 
+
 WORKFLOW_LABELS = {
-    "Lite workflow": {
-        "script": "molscout.py",
-        "help": "Run path search, TS optimization, IRC, VIB, and final plots.",
-        "input_mode": "reactant_product",
-    },
-    "Full workflow": {
-        "script": "molscout.py",
-        "help": "Run path search, TS optimization, IRC, VIB, energy refinement (DFT), and final plots.",
-        "input_mode": "reactant_product",
-    },
-    "IRC workflow only": {
-        "script": "molscout.py",
-        "help": "Run TS optimization and IRC from an existing trajectory or coordinate file.",
-        "input_mode": "single_input",
-    },
-    "VIB workflow only": {
-        "script": "molscout.py",
-        "help": "Run vibrational analysis from an existing trajectory or coordinate file.",
-        "input_mode": "single_input",
-    },
-    "Figure refresh only": {
-        "script": "molscout.py",
-        "help": "Regenerate figures from an existing trajectory and result CSV.",
-        "input_mode": "single_input_with_result",
-    },
+    name: {"script": "molscout.py", "help": help_text, "input_mode": mode}
+    for name, (_, _, mode, help_text) in PRESETS.items()
 }
 
 INTERNAL_WORKFLOWS = {

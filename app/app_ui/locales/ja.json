@@ -436,5 +436,14 @@
   "Active Colab jobs cannot be deleted.": "待機中・実行中のColabジョブは削除できません。",
   "PySCF basis, XC and solvent availability will be checked by the Colab worker.": "基底関数・汎関数・溶媒の利用可否はColab側のPySCFで確認します。",
   "Fixed atoms are excluded from displacements. Free-molecule thermochemistry will be skipped.": "固定原子は振動計算の変位対象から除外します。自由分子の熱化学補正は行いません。",
-  "The previous evaluation model is unavailable. Select a supported model.": "前の評価モデルは使えません。対応モデルを選択してください。"
+  "The previous evaluation model is unavailable. Select a supported model.": "前の評価モデルは使えません。対応モデルを選択してください。",
+  "#### Preset and input source": "#### プリセットと入力元",
+  "Check the selected steps below.": "下の工程を確認してください。",
+  "Run the initial path search without TS optimization or IRC.": "初期経路の探索だけを行います。",
+  "Optimize a transition state from a supplied structure or trajectory.": "入力した構造または軌跡からTSを最適化します。",
+  "Run IRC from one optimized transition state without reoptimizing it.": "最適化済みのTSを1構造指定して、IRCを実行します。",
+  "Steps: I = Path, T = TS Opt, R = IRC, V = Vib, E = Refine, - = Off.": "Steps　I＝初期経路、T＝TS最適化、R＝IRC、V＝振動解析、E＝エネルギー精密化、-＝無効",
+  "Path / TS": "経路 / TS",
+  "CAT / Batch": "CAT / 一括処理",
+  "Preview steps": "工程を確認"
 }

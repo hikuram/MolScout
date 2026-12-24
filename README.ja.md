@@ -142,6 +142,25 @@ podman compose exec molscout \
 
 新規 job は終了処理で自動登録されます。Streamlit の `Data` page から session 横断検索、手動再スキャン、欠損 file・未登録 file・孤立 directory の診断ができます。再スキャンと診断は file を削除または移動しません。
 
+### Submit のプリセットとジョブID（Phase 6.3）
+
+**Path / TS** の初期選択は Standard（旧 Lite）です。Steps は投入時の工程を Path、TS Opt、IRC、Vib、Refine の順に示し、無効な工程には `-` を表示します。IRC 単独では TS 最適化を省略するため、最適化済みの TS 構造を1つ入力してください。
+
+| Preset | Steps |
+| --- | --- |
+| Path only | `I----` |
+| Standard | `ITRV-` |
+| Full | `ITRVE` |
+| TS Opt | `-T---` |
+| TS Opt + IRC | `-TR--` |
+| IRC | `--R--` |
+| Vib | `---V-` |
+| Replot | `FIG` |
+
+**CAT / Batch** は末尾の2桁で Vib と Refine の有無を示します（例 `CATV-`）。単独の一点計算は `SPC`、エネルギー精密化は `ER` です。
+
+新しいジョブは自動Cross評価を含め、セッション内の通し番号（`001`、`002`、…、`1000`）を使います。旧IDは保持し、既存の最大番号に続けて採番します。削除した番号は再利用しません。採番後に登録が失敗すると欠番が生じます。
+
 ## core workflow の直接実行
 
 command-line 操作が必要な場合は、reactant/product workflow を直接起動できます。

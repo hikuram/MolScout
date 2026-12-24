@@ -30,16 +30,16 @@ change_warning(session["session_id"])
 
 submit_view = section_switch(
     "submit workflow",
-    [t('Reaction path search'), t('File concatenation')],
+    [t('Path / TS'), t('CAT / Batch')],
     key=f"{session['session_id']}_submit_view",
     guard_session=session["session_id"],
     captions={
-        t('Reaction path search'): t('Queue minimum-energy path search, IRC, and vibrational analysis.'),
-        t('File concatenation'): t('Queue file concatenation and batch processing.'),
+        t('Path / TS'): t('Queue minimum-energy path search, IRC, and vibrational analysis.'),
+        t('CAT / Batch'): t('Queue file concatenation and batch processing.'),
     },
 )
 
-if submit_view == t('Reaction path search'):
+if submit_view == t('Path / TS'):
     render_job_submission(session)
 else:
     render_concat_submission(session)

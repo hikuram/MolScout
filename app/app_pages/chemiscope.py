@@ -530,7 +530,7 @@ if len(selected_jobs) > 1:
             {
                 "Job": str(item.get("job_id") or "-"),
                 "Method": method_display(item),
-                "Workflow": workflow_display(item),
+                "Steps": workflow_display(item),
                 "Status": str(item.get("status") or "-"),
                 "Job Note": str(item.get("notes") or ""),
             }

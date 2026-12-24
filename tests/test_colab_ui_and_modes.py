@@ -146,7 +146,7 @@ class ColabModesAndJobTablesTestCase(unittest.TestCase):
             "workflow": "Lite workflow",
             "workflow_steps": {"initial_path": True, "ts_opt": True, "irc": True, "vib": True, "refine": False},
         }
-        self.assertEqual(self.jt.workflow_chip_tokens(j_lite), ["I", "T", "R", "V"])
+        self.assertEqual(self.jt.workflow_chip_tokens(j_lite), ["I", "T", "R", "V", "-"])
 
         j_full = {
             "workflow": "Full workflow",
@@ -158,7 +158,7 @@ class ColabModesAndJobTablesTestCase(unittest.TestCase):
             "workflow": "Concatenation & Batch",
             "workflow_steps": {"vib": True, "refine": False},
         }
-        self.assertEqual(self.jt.workflow_chip_tokens(j_cat), ["CAT", "V"])
+        self.assertEqual(self.jt.workflow_chip_tokens(j_cat), ["CAT", "V", "-"])
 
         self.assertEqual(self.jt.workflow_chip_tokens({"workflow": "Single-point Evaluation"}), ["SPC"])
         self.assertEqual(self.jt.workflow_chip_tokens({"workflow": "Energy Refinement"}), ["ER"])
@@ -212,7 +212,7 @@ class ColabModesAndJobTablesTestCase(unittest.TestCase):
         kw = self.st_calls[0]["kw"]
         self.assertEqual(list(df["status"]), [["Completed"], ["Failed"]])
         self.assertEqual(list(df["exec"]), [["Colab"], ["Local"]])
-        self.assertEqual(list(df["workflow"]), [["I", "T", "R", "V", "E"], ["I"]])
+        self.assertEqual(list(df["workflow"]), [["I", "T", "R", "V", "E"], ["I", "-", "-", "-", "-"]])
         self.assertIsNotNone(df["chemiscope"].iloc[0])
         import pandas as pd
         self.assertTrue(pd.isna(df["chemiscope"].iloc[1]))

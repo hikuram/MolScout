@@ -9,7 +9,7 @@ from .backend_settings import validate_upet_job
 from .job_runner import build_command
 from .job_manifest import manifest_input, write_job_manifest
 from .session_manager import (default_job_payload, default_pyscf_config, get_job, get_session,
-                              job_dir, next_job_id, save_job)
+                              insert_job_payload, job_dir, list_job_payloads, next_job_id, save_job)
 from .worker_contract import atomic_json, read_json
 
 
@@ -43,13 +43,19 @@ def stage_additional_job(parent, artifact, model, *, refinement=False, forces=Fa
     charge = int(source_cfg.get('CHARGE', parent.get('charge', 0)))
     mult = int(source_cfg.get('MULT', parent.get('mult', 1)))
     workflow = 'Energy Refinement' if refinement else 'Single-point Evaluation'
-    jid = parent['job_id'] + '-cross' if automatic else next_job_id(sid, workflow)
     if automatic:
-        existing = get_job(sid, jid)
+        # The queue/Colab sync lock serializes callbacks. A crash can leave the
+        # child committed before the parent link is saved. Also accept old IDs.
+        linked = parent.get('cross_worker_job_id') or parent['job_id'] + '-cross'
+        existing = get_job(sid, linked)
+        if not existing:
+            existing = next((j for j in list_job_payloads(sid)
+                             if j.get('automatic_evaluation') and j.get('source_job_id') == parent['job_id']), None)
         if existing:
             if existing.get('source_job_id') != parent['job_id'] or existing.get('source_artifact') != artifact or existing.get('evaluation_model') != model:
                 raise ValueError('Automatic evaluation identity mismatch')
             return existing
+    jid = next_job_id(sid)
     job = default_job_payload(sid, jid)
     root = job_dir(sid, jid)
     session = get_session(sid)
@@ -99,10 +105,9 @@ def stage_additional_job(parent, artifact, model, *, refinement=False, forces=Fa
             config_original_name=None, config_stored_path=root / 'submitted_config.json',
             inputs=[manifest_input(role='input', original_name=source.name, stored_path=snapshot, job_root=root)],
             source_job={'session_id': sid, 'job_id': parent['job_id'], 'artifact': artifact}, pyscf_config=profile)
-        save_job(job)
+        insert_job_payload(job)
     except Exception:
-        # Existing deterministic directory may be left after a restart; it is not
-        # a published job until save_job succeeds. Never overwrite the source.
+        # Remove only an unpublished draft. Its number stays reserved.
         if not get_job(sid, jid):
             shutil.rmtree(root, ignore_errors=True)
         raise

@@ -15,9 +15,9 @@ from .worker_contract import read_json
 # The follow-up label and the existing Submit preset have different purposes.
 PATH_PRESETS = {
     "Path search": ("Lite workflow", {"initial_path", "ts_opt", "irc", "vib"}),
-    "TS optimization": ("IRC workflow only", {"ts_opt"}),
+    "TS optimization": ("TS Opt", {"ts_opt"}),
     "TS optimization + IRC": ("IRC workflow only", {"ts_opt", "irc"}),
-    "IRC from optimized TS": ("IRC workflow only", {"irc"}),
+    "IRC from optimized TS": ("IRC", {"irc"}),
     "Vibration": ("VIB workflow only", {"vib"}),
 }
 CAT_PRESETS = ("Geometry optimization", "Single point", "CAT")

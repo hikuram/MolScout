@@ -10,15 +10,17 @@ from .config import INPUT_EXTENSIONS
 from .database import (
     delete_job_payload,
     delete_session_payload,
+    insert_job_payload,
     list_job_payloads,
     list_session_payloads,
     read_job_payload,
     read_session_payload,
+    reserve_job_number,
     write_job_payload,
     write_session_payload,
 )
 from .paths import ARCHIVES_DIR, CORE_DIR, SESSIONS_DIR
-from .utils import now_iso, parse_iso, safe_name, slug_with_timestamp
+from .utils import now_iso, parse_iso, slug_with_timestamp
 
 
 def session_dir(session_id: str) -> Path:
@@ -172,20 +174,18 @@ def touch_session(session_id: str) -> dict | None:
     return payload
 
 
-def next_job_id(session_id: str, workflow: str) -> str:
-    prefix = safe_name(workflow.lower().replace(" ", "-"), fallback="job")
-    existing = {job["job_id"] for job in list_job_payloads(session_id)}
-    existing.update(path.name for path in jobs_dir(session_id).glob("*") if path.is_dir())
-    index = 1
-    while True:
-        candidate = f"{index:03d}-{prefix}"
-        if candidate not in existing:
-            return candidate
-        index += 1
+def next_job_id(session_id: str) -> str:
+    """Reserve a session-wide ID, respecting old numbered directories on disk."""
+    floor = 0
+    for path in jobs_dir(session_id).glob("*"):
+        prefix = path.name.partition("-")[0]
+        if prefix.isascii() and prefix.isdigit() and path.is_dir():
+            floor = max(floor, int(prefix))
+    return f"{reserve_job_number(session_id, floor):03d}"
 
 
 def create_job(session_id: str, owner_label: str, workflow: str) -> dict:
-    job_id = next_job_id(session_id, workflow)
+    job_id = next_job_id(session_id)
     root = job_dir(session_id, job_id)
     for child in ["inputs", "artifacts"]:
         (root / child).mkdir(parents=True, exist_ok=True)
@@ -193,12 +193,7 @@ def create_job(session_id: str, owner_label: str, workflow: str) -> dict:
     payload["name"] = workflow
     payload["workflow"] = workflow
     payload["owner_label"] = owner_label or "anonymous"
-    write_job_payload(payload)
-
-    session = get_session(session_id)
-    if session:
-        session["job_order"] = [*session.get("job_order", []), job_id]
-        save_session(session)
+    insert_job_payload(payload)
     return payload
 
 

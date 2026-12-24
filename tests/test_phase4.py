@@ -100,6 +100,13 @@ def gui(monkeypatch, tmp_path):
     from app_ui.followup_panel import queue_followup
     monkeypatch.setenv("MOLSCOUT_EXECUTION_MODE", "container")
     monkeypatch.setattr(sm, "SESSIONS_DIR", tmp_path)
+    from app_core import additional_jobs
+    import itertools
+    numbers = itertools.count(1)
+    monkeypatch.setattr(sm, "reserve_job_number", lambda sid, floor: next(numbers))
+    monkeypatch.setattr(sm, "insert_job_payload", lambda job: None)
+    monkeypatch.setattr(additional_jobs, "insert_job_payload", lambda job: None)
+    monkeypatch.setattr(additional_jobs, "list_job_payloads", lambda sid: [])
     monkeypatch.setattr(sm, "write_job_payload", lambda job: None)
     monkeypatch.setattr(sm, "list_job_payloads", lambda sid: [])
     monkeypatch.setattr(sm, "get_session", lambda sid: None)
@@ -195,7 +202,7 @@ def test_xyz_guard(gui, monkeypatch):
     assert app.warning and app.selectbox[0].value == "Full workflow"
     app.button(key="test_change_False").click().run()
     assert app.text_area[0].value == text
-    (app.get("segmented_control") or app.get("button_group"))[0].select("File concatenation").run()
+    (app.get("segmented_control") or app.get("button_group"))[0].select("CAT / Batch").run()
     app.button(key="test_change_True").click().run()
     assert not app.exception and not app.text_area
     (app.get("segmented_control") or app.get("button_group"))[1].select("Paste XYZ").run()
@@ -421,3 +428,37 @@ def test_colab_pyscf_save_button(gui, monkeypatch):
     next(b for b in app.button if "Save config" in b.label).click().run()
     assert not app.exception and not app.error
     assert stored[0]["pyscf_config"]["pyscf"]["xc"] == session["pyscf_config"]["pyscf"]["xc"]
+
+
+def test_submit_preset_steps_and_irc_input(gui, monkeypatch):
+    from app_core.backend_settings import workflow_display
+
+    app = submit_app(monkeypatch).run()
+    selector = app.selectbox(key="test_preset")
+    assert selector.label == "Preset" and selector.value == "Lite workflow"
+    assert selector.options == ["Path only", "Standard", "Full", "TS Opt",
+                                "TS Opt + IRC", "IRC", "Vib", "Replot"]
+    for key, mask in [("Lite workflow", "ITRV-"), ("Full workflow", "ITRVE"),
+                      ("Path only", "I----"), ("TS Opt", "-T---"),
+                      ("IRC workflow only", "-TR--"), ("VIB workflow only", "---V-"),
+                      ("Figure refresh only", "FIG"), ("IRC", "--R--")]:
+        app.selectbox(key="test_preset").select(key).run()
+        assert not app.exception
+        if mask != "FIG":
+            for name, code in zip(("initial_path", "ts_opt", "irc", "vib", "refine"), mask):
+                assert app.checkbox(key="test_workflow_step_" + name).value == (code != "-")
+    app.selectbox(key="test_method").select("orbmol").run()
+    app.selectbox(key="test_preset").select("TS Opt").run()
+    assert not app.checkbox(key="test_from_ts").value
+    app.selectbox(key="test_preset").select("IRC").run()
+    assert app.selectbox(key="test_method").value == "orbmol"
+    assert app.checkbox(key="test_from_ts").value
+    (app.get("segmented_control") or app.get("button_group"))[1].select("Paste XYZ").run()
+    app.text_area[0].input("2\n\nH 0 0 0\nH 0 0 0.74\n").run()
+    next(b for b in app.button if b.label == "Add job to queue").click().run()
+    assert not app.exception and not app.error
+    job, = gui[2]
+    assert job["job_id"] == "001"
+    assert job["config_overrides"]["IRC_FROM_TS"]
+    assert workflow_display(job) == "--R--"
+    assert make_request(job, Path(job["output_dir"]).parent)["arguments"]["workflow"] == "IRC"

@@ -98,7 +98,7 @@ if len(selected_jobs) > 1:
                 "Target": "▶" if str(item.get("job_id")) == focused_job_id else "",
                 "Job": str(item.get("job_id") or "-"),
                 "Method": method_display(item),
-                "Workflow": workflow_display(item),
+                "Steps": workflow_display(item),
                 "Status": str(item.get("status") or "-"),
                 "Job Note": str(item.get("notes") or ""),
             }

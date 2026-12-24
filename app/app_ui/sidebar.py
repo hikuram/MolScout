@@ -735,7 +735,7 @@ def _render_session_jobs_selector(
         {
             "Job": str(item.get("job_id") or "-"),
             "Method": method_display(item),
-            "Workflow": workflow_display(item),
+            "Steps": workflow_display(item),
             "Status": str(item.get("status") or "-"),
             "Job Note": str(item.get("notes") or ""),
         }
@@ -745,7 +745,7 @@ def _render_session_jobs_selector(
     column_config = {
         "Job": st.column_config.TextColumn("Job", width="medium"),
         "Method": st.column_config.TextColumn("Method", width="medium"),
-        "Workflow": st.column_config.TextColumn("Workflow", width="small", help="I=Initial Path, T=TSopt, R=IRC, V=Vibration/Thermo, E=Energy Refinement; -=disabled"),
+        "Steps": st.column_config.TextColumn("Steps", width="small", help="I=Initial Path, T=TSopt, R=IRC, V=Vibration/Thermo, E=Energy Refinement; -=disabled"),
         "Status": st.column_config.TextColumn("Status", width="small"),
         "Job Note": st.column_config.TextColumn("Job Note", width="large"),
     }
@@ -910,7 +910,7 @@ def render_database_sidebar(sessions: list[dict] | None = None) -> dict | None:
 
                 job_labels = {
                     str(item["job_id"]): (
-                        f"{item['job_id']} | {item.get('workflow') or item.get('name') or '-'} | "
+                        f"{item['job_id']} | {workflow_display(item)} | "
                         f"{item.get('status') or '-'}"
                     )
                     for item in jobs
@@ -953,9 +953,8 @@ def render_database_sidebar(sessions: list[dict] | None = None) -> dict | None:
                             "Indexed Files",
                             int(selected_job.get("artifact_catalog_count") or 0),
                         )
-                        workflow = selected_job.get("workflow") or selected_job.get("name") or "-"
                         method = method_display(selected_job)
-                        st.caption(f"Workflow: {workflow}")
+                        st.caption(f"Steps: {workflow_display(selected_job)}")
                         st.caption(f"Method: {method}")
                         st.caption(
                             f"Charge: {selected_job.get('charge', 0)} | "
@@ -965,20 +964,6 @@ def render_database_sidebar(sessions: list[dict] | None = None) -> dict | None:
                             f"Created: {format_app_time(selected_job.get('created_at'))} | "
                             f"Exit: {'-' if selected_job.get('exit_code') is None else selected_job.get('exit_code')}"
                         )
-                        selected_steps = [
-                            label
-                            for key, label in [
-                                ("initial_path", "Initial Path"),
-                                ("ts_opt", "TS Opt"),
-                                ("irc", "IRC"),
-                                ("vib", "Vib & Thermo"),
-                                ("refine", "Energy Refine"),
-                            ]
-                            if selected_job.get("workflow_steps", {}).get(key)
-                        ]
-                        if selected_steps:
-                            st.caption("Steps: " + ", ".join(selected_steps))
-
                         st.caption(f"Job Note: {selected_job.get('notes') or '-'}")
 
                         with st.expander("Run Settings", expanded=False):

@@ -40,6 +40,21 @@ _SCHEMA_STATEMENTS = (
     )
     """,
     """
+    CREATE TABLE IF NOT EXISTS job_counters (
+        session_id TEXT PRIMARY KEY REFERENCES sessions(session_id) ON DELETE CASCADE,
+        last_number BIGINT NOT NULL
+    )
+    """,
+    """
+    INSERT INTO job_counters (session_id, last_number)
+    SELECT j.session_id, max(substring(j.job_id FROM '^[0-9]+')::bigint)
+    FROM jobs j
+    WHERE j.job_id ~ '^[0-9]+(-|$)'
+      AND NOT EXISTS (SELECT 1 FROM job_counters c WHERE c.session_id = j.session_id)
+    GROUP BY j.session_id
+    ON CONFLICT (session_id) DO NOTHING
+    """,
+    """
     CREATE TABLE IF NOT EXISTS queue_state (
         singleton BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (singleton),
         payload JSONB NOT NULL
@@ -236,6 +251,47 @@ def delete_session_payload(session_id: str) -> None:
     with _connect() as connection:
         with connection.cursor() as cursor:
             cursor.execute("DELETE FROM sessions WHERE session_id = %s", (session_id,))
+
+
+def reserve_job_number(session_id: str, floor: int) -> int:
+    """Commit the number before staging. Failed submissions can leave gaps."""
+    ensure_database()
+    with _connect() as connection:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                INSERT INTO job_counters (session_id, last_number)
+                VALUES (%s, %s)
+                ON CONFLICT (session_id) DO UPDATE
+                SET last_number = GREATEST(job_counters.last_number + 1, EXCLUDED.last_number)
+                RETURNING last_number
+                """,
+                (session_id, floor + 1),
+            )
+            return cursor.fetchone()[0]
+
+
+def insert_job_payload(payload: dict) -> None:
+    """Register a new job and append its ID without rewriting other session settings."""
+    ensure_database()
+    sid, jid = payload["session_id"], payload["job_id"]
+    with _connect() as connection:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "INSERT INTO jobs (session_id, job_id, payload) VALUES (%s, %s, %s)",
+                (sid, jid, Jsonb(payload)),
+            )
+            cursor.execute(
+                """
+                UPDATE sessions
+                SET payload = payload || jsonb_build_object(
+                    'job_order', COALESCE(payload->'job_order', '[]'::jsonb) || %s::jsonb,
+                    'updated_at', %s::text
+                )
+                WHERE session_id = %s
+                """,
+                (Jsonb([jid]), payload["updated_at"], sid),
+            )
 
 
 def list_job_payloads(session_id: str) -> list[dict]:
@@ -504,6 +560,8 @@ def search_artifact_records(
             COALESCE(s.payload->>'owner_label', '') AS owner_label,
             COALESCE(j.payload->>'name', '') AS job_name,
             COALESCE(j.payload->>'workflow', '') AS workflow,
+            j.payload->'workflow_steps' AS workflow_steps,
+            j.payload->'config_overrides'->>'INIT_PATH_METHOD' AS init_path_method,
             COALESCE(j.payload->>'method', '') AS method,
             COALESCE(j.payload->>'status', '') AS job_status,
             COALESCE(j.payload->>'notes', '') AS job_notes,
@@ -531,6 +589,8 @@ def search_artifact_records(
         "owner_label",
         "job_name",
         "workflow",
+        "workflow_steps",
+        "init_path_method",
         "method",
         "job_status",
         "job_notes",

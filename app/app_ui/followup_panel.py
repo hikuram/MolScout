@@ -194,7 +194,7 @@ def render_followup(session, job, *, preferred=(), frame=None):
             if preset == "IRC from optimized TS":
                 st.warning(t("Use only a verified TS at the selected level. TS optimization is skipped."))
             if preset == "Path search":
-                st.caption(f"{values['init_path_method']} · {t('Lite workflow (no refine)')}")
+                st.caption(f"{values['init_path_method']} · Standard")
             st.caption(t("Open Submit to change inherited settings before queuing."))
         cols = st.columns(2)
         edit = cols[0].button(t("Open in Submit"), key=key + "_edit", type="primary")

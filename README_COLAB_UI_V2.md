@@ -18,11 +18,11 @@
 
 ### 3. Queue / Recently Finished のコンパクト表形式化（Streamlit 公式スキル準拠）
 - カード展開（`_render_job_row_card`）を廃止し、ネイティブ **`st.dataframe` + `st.column_config`** に統一（1 行 ≈ 35px、5 件で約 213px）。
-- `Status` / `Exec (Local/Colab)` / `Method` / `Workflow (I T R V E / CAT / SPC / ER / FIG)` を **`MultiselectColumn` のカラーバッジ**で表示。
+- `Status` / `Exec (Local/Colab)` / `Method` / `Steps (I T R V E / CAT / SPC / ER / FIG)` を **`MultiselectColumn` のカラーバッジ**で表示。
 - `Results` / `Chemiscope` 遷移は **`ButtonColumn`**（同一タブ即時遷移、未対応バージョンでは **`LinkColumn`** へ自動フォールバック）を採用。
 - 実行中・待機中の Colab ジョブも `Shared queue` の同じ表に統合（`Exec = Colab`）。
 - Stop / Cancel / 並び替え / Delete ボタンは追加せず一覧性を優先。
 
 ## 適用手順
 
-Phase 6.1 / 6.2 では設定を適用済みです。[移行方法と実機確認手順](README_COLAB_BRIDGE.md) を参照してください。
+Phase 6.3 では設定を適用済みです。[移行方法と実機確認手順](README_COLAB_BRIDGE.md) を参照してください。

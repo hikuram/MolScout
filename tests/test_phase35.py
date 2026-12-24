@@ -116,17 +116,21 @@ def test_automatic_job_stages_one_snapshot(tmp_path, monkeypatch):
     monkeypatch.setitem(sys.modules,'app_core.session_manager',SimpleNamespace(
         default_job_payload=lambda sid,jid:dict(session_id=sid,job_id=jid,status='queued',output_dir=str(root/jid/'run_output')),
         default_pyscf_config=lambda:{},get_job=lambda sid,jid:db.get(jid),get_session=lambda sid:{'pyscf_config':{'profile':'test'}},
-        job_dir=job_dir,next_job_id=lambda sid,workflow:'manual',save_job=save))
+        job_dir=job_dir,next_job_id=lambda sid:'002',save_job=save,insert_job_payload=save,
+        list_job_payloads=lambda sid:list(db.values())))
     monkeypatch.setitem(sys.modules,'app_core.job_runner',SimpleNamespace(build_command=lambda **kw:['mock']))
     monkeypatch.setitem(sys.modules,'app_core.job_manifest',SimpleNamespace(manifest_input=lambda **kw:{},write_job_manifest=lambda *a,**kw:None))
     spec=importlib.util.spec_from_file_location('app_core.test_additional_jobs',ROOT/'app/app_core/additional_jobs.py')
     mod=importlib.util.module_from_spec(spec);spec.loader.exec_module(mod)
     parent=dict(session_id='s',job_id='parent',status='completed',output_dir=str(source),method='orbmol')
     child=mod.automatic_evaluation(parent)
+    assert child['job_id']=='002'
     assert child['source_job_id']=='parent' and child['evaluation_model']=='tauri-l'
     assert child['config_overrides']['EVALUATION_AUX'] is True
     assert Path(child['inputs'][0]).read_bytes()==b'original trajectory'
     traj.write_bytes(b'changed source')
     assert mod.automatic_evaluation(parent)['job_id']==child['job_id']
     assert Path(child['inputs'][0]).read_bytes()==b'original trajectory'
+    parent.pop('cross_worker_job_id')
+    assert mod.automatic_evaluation(parent)['job_id']=='002'
     assert len(db)==2

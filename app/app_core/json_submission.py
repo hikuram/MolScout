@@ -6,44 +6,13 @@ import json
 from pathlib import Path
 from typing import Any
 
+from .presets import PRESET_STEPS
 from .tauri_settings import DEFAULT_TAURI_SIZE, validate_tauri_job
 from .backend_settings import DEFAULT_UPET_SIZE, validate_upet_job, validate_hyff_job
 
 
 class JsonSubmissionError(ValueError):
     """Raised when an uploaded JSON configuration cannot be submitted."""
-
-
-WORKFLOW_PRESETS = {
-    "Lite workflow": {
-        "initial_path": True,
-        "ts_opt": True,
-        "irc": True,
-        "vib": True,
-        "refine": False,
-    },
-    "Full workflow": {
-        "initial_path": True,
-        "ts_opt": True,
-        "irc": True,
-        "vib": True,
-        "refine": True,
-    },
-    "IRC workflow only": {
-        "initial_path": False,
-        "ts_opt": True,
-        "irc": True,
-        "vib": False,
-        "refine": False,
-    },
-    "VIB workflow only": {
-        "initial_path": False,
-        "ts_opt": False,
-        "irc": False,
-        "vib": True,
-        "refine": False,
-    },
-}
 
 
 PATH_DEFAULT_KEY_MAP = {
@@ -263,10 +232,10 @@ def workflow_steps(config: dict[str, Any]) -> dict[str, bool]:
 def infer_workflow_preset(config: dict[str, Any]) -> str:
     """Return the closest GUI workflow preset for a resolved configuration."""
     steps = workflow_steps(config)
-    for preset, preset_steps in WORKFLOW_PRESETS.items():
-        if steps == preset_steps:
+    for preset, preset_steps in PRESET_STEPS.items():
+        if preset != "Figure refresh only" and steps == preset_steps:
             return preset
-    return "Full workflow"
+    return "Full workflow" if steps["initial_path"] else "IRC workflow only"
 
 
 def configuration_summary(config: dict[str, Any]) -> list[dict[str, str]]:
@@ -297,7 +266,7 @@ def configuration_summary(config: dict[str, Any]) -> list[dict[str, str]]:
             "Setting": "Initial path",
             "Value": initial_path if steps["initial_path"] else "Disabled",
         },
-        {"Setting": "Workflow steps", "Value": ", ".join(enabled) or "None"},
+        {"Setting": "Steps", "Value": ", ".join(enabled) or "None"},
         {"Setting": "Input mode", "Value": input_mode(config).replace("_", " ")},
         {"Setting": "Result CSV", "Value": result_name(config)},
     ]

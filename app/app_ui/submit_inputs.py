@@ -113,7 +113,7 @@ def activate_followup(session):
     state[f"{sid}_followup"] = draft
     cat = draft["cat"]
     prefix = f"{sid}_cat" if cat else sid
-    state[f"{sid}_submit_view"] = t("File concatenation" if cat else "Reaction path search")
+    state[f"{sid}_submit_view"] = t("CAT / Batch" if cat else "Path / TS")
     state[f"{prefix}_source_mode"] = t("Follow-up")
     state[f"{prefix}_note"] = draft["name"]
     keys = concat_submit_state_keys(sid) if cat else path_submit_state_keys(sid)

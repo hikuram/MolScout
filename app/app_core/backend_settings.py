@@ -1,6 +1,8 @@
 """Phase 3 job routing and display helpers, independent of ML libraries."""
 from __future__ import annotations
 
+from .presets import step_tokens
+
 MLIP_METHODS = ('so3lr-tauri', 'orbmol', 'upet-omol', 'hyff-mol-pro')
 UPET_SIZES = ('s', 'l')
 DEFAULT_UPET_SIZE = 's'
@@ -45,20 +47,7 @@ def method_display(job):
 
 
 def workflow_display(job):
-    name = str(job.get('workflow') or job.get('name') or '-')
-    if name == 'Single-point Evaluation':
-        return 'SPC'
-    if name == 'Energy Refinement':
-        return 'ER'
-    if name == 'Figure refresh only':
-        return 'FIG'
-    steps = job.get('workflow_steps')
-    if not isinstance(steps, dict) or not steps:
-        return name
-    if name == 'Concatenation & Batch' or (job.get('config_overrides') or {}).get('INIT_PATH_METHOD') == 'CAT':
-        # CAT is not a reaction-path search; retain the special job type.
-        return 'CAT ' + ''.join(c if steps.get(k) else '-' for c, k in [('V','vib'),('E','refine')])
-    return ''.join(c if steps.get(k) else '-' for c, k in [('I','initial_path'),('T','ts_opt'),('R','irc'),('V','vib'),('E','refine')])
+    return "".join(step_tokens(job))
 
 
 def primary_specs(method, extras, *, orbmol_version, tauri_size, upet_size, alpb_solvent,

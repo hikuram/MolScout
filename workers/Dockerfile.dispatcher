@@ -4,6 +4,7 @@ COPY --from=dockercli /usr/local/bin/docker /usr/local/bin/docker
 WORKDIR /opt/MolScout
 
 COPY app/app_core/worker_contract.py \
+     app/app_core/presets.py \
      app/app_core/backend_settings.py \
      app/app_core/tauri_settings.py \
      app/app_core/additional_settings.py \

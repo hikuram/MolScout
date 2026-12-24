@@ -188,5 +188,5 @@ def test_workflow_and_method_display():
     assert method_display(job) == 'PET-OMol-L'
     assert workflow_display(job) == 'ITR--'
     assert workflow_display({'workflow':'Figure refresh only'}) == 'FIG'
-    assert workflow_display({'workflow':'Concatenation & Batch', 'workflow_steps':{'vib':True}}) == 'CAT V-'
+    assert workflow_display({'workflow':'Concatenation & Batch', 'workflow_steps':{'vib':True}}) == 'CATV-'
     assert workflow_display({'workflow':'Old job'}) == 'Old job'

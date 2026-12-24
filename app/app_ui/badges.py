@@ -4,18 +4,10 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
-WORKFLOW_STEP_SPECS = (
-    ("I", "initial_path", "blue"),
-    ("T", "ts_opt", "blue"),
-    ("R", "irc", "blue"),
-    ("V", "vib", "blue"),
-    ("E", "refine", "orange"),
-)
+from app_core.presets import step_tokens
 
-CAT_STEP_SPECS = (
-    ("V", "vib", "blue"),
-    ("E", "refine", "orange"),
-)
+STEP_COLORS = {"I": "blue", "T": "blue", "R": "blue", "V": "blue", "E": "orange",
+               "-": "gray", "CAT": "gray", "SPC": "violet", "ER": "orange", "FIG": "gray"}
 
 STATUS_BADGES = {
     "completed": ":green-badge[:material/check_circle: Completed]",
@@ -65,32 +57,7 @@ def priority_badge_md(job: Mapping[str, object], *, show_when_unset: bool = Fals
 
 def workflow_badges_md(job: Mapping[str, object]) -> str:
     """Render workflow stages as compact native Markdown badges."""
-    name = str(job.get("workflow") or job.get("name") or "-")
-    if name == "Single-point Evaluation":
-        return ":violet-badge[SPC]"
-    if name == "Energy Refinement":
-        return ":orange-badge[ER]"
-    if name == "Figure refresh only":
-        return ":gray-badge[FIG]"
-
-    steps = job.get("workflow_steps")
-    if not isinstance(steps, Mapping) or not steps:
-        return f":gray-badge[{safe_badge_text(name)}]"
-
-    overrides = job.get("config_overrides") or {}
-    is_cat = (
-        name == "Concatenation & Batch"
-        or (isinstance(overrides, Mapping) and overrides.get("INIT_PATH_METHOD") == "CAT")
+    return " ".join(
+        f":{STEP_COLORS.get(token, 'gray')}-badge[{safe_badge_text(token)}]"
+        for token in step_tokens(job)
     )
-    if is_cat:
-        tokens = [":gray-badge[CAT]"]
-        for code, key, color in CAT_STEP_SPECS:
-            badge_color = color if steps.get(key) else "gray"
-            tokens.append(f":{badge_color}-badge[{code}]")
-        return " ".join(tokens)
-
-    tokens = []
-    for code, key, color in WORKFLOW_STEP_SPECS:
-        badge_color = color if steps.get(key) else "gray"
-        tokens.append(f":{badge_color}-badge[{code}]")
-    return " ".join(tokens)
