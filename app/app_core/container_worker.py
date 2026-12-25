@@ -35,8 +35,6 @@ def main():
     if request['worker'] != os.environ.get('MOLSCOUT_WORKER_KIND'):
         raise RuntimeError('Wrong worker image for requested method')
     config = read_json(args.config) if args.config else {}
-    if os.environ.get("MOLSCOUT_COLAB_RUNNER") == "1":
-        validate_colab_profiles(root, args, config)
     if request.get('schema_version', 1) >= 3:
         # Save the exact VIB/refinement geometries and the thermal correction for
         # subsequent main-environment or manually submitted evaluation stages.
@@ -46,10 +44,14 @@ def main():
         if 'thermal_corr_G [kcal/mol]' not in columns:
             columns.append('thermal_corr_G [kcal/mol]')
         config['THERMO_EXTRA_CSV_COLUMNS'] = columns
-        if request.get('deferred_refine'):
-            config['DEFERRED_REFINE_ON'] = True
-            config['REFINE_ENERGY_ON'] = False
-            args.refine = False
+    if request.get('deferred_refine'):
+        config['DEFERRED_REFINE_ON'] = True
+        config['REFINE_ENERGY_ON'] = False
+        args.refine = False
+    # Validate only PySCF profiles that execute in this worker environment.
+    # Deferred DFT refinement validates its profile in the GPU4PySCF environment.
+    if os.environ.get("MOLSCOUT_COLAB_RUNNER") == "1":
+        validate_colab_profiles(root, args, config)
     if request['worker'] == 'tauri':
         from .tauri_settings import validate_tauri_job
         validate_tauri_job(config, refine=bool(config.get('REFINE_ENERGY_ON', args.refine)))
@@ -59,31 +61,55 @@ def main():
     atomic_json(runtime_config, config)
     args.config = str(runtime_config)
     packages = {}
-    for name in ('ase', 'sella', 'pydmf', 'cyipopt', 'pyscf', 'gpu4pyscf', 'orb-models',
-                 'upet', 'hyff', 'torch', 'so3lr', 'jax', 'jaxlib', 'flax', 'jax-md', 'numpy', 'scipy'):
+    for name in (
+        'ase', 'sella', 'pydmf', 'cyipopt', 'pyscf', 'gpu4pyscf', 'orb-models',
+        'upet', 'hyff', 'torch', 'so3lr', 'jax', 'jaxlib', 'flax', 'jax-md',
+        'numpy', 'scipy',
+    ):
         try:
             packages[name] = importlib.metadata.version(name)
         except importlib.metadata.PackageNotFoundError:
             continue
     revision = Path('/opt/so3lr-revision.txt')
     lock = Path('/opt/so3lr/uv.lock')
-    provenance = {'schema_version': 1, 'request_id': request['request_id'], 'worker': request['worker'],
-                  'method': args.method, 'python': platform.python_version(), 'packages': packages}
+    provenance = {
+        'schema_version': 1,
+        'request_id': request['request_id'],
+        'worker': request['worker'],
+        'method': args.method,
+        'python': platform.python_version(),
+        'packages': packages,
+    }
     if request['worker'] == 'tauri':
-        provenance.update(model=f"so3lr-tauri-{args.tauri_size or config.get('TAURI_SIZE', 'l')}-{config.get('TAURI_RELEASE', '2606')}",
-                          model_license='CC BY-NC 4.0', precision='float64',
-                          lr_cutoff_A=config.get('TAURI_LR_CUTOFF', 100.0),
-                          so3lr_revision=revision.read_text().strip() if revision.is_file() else None,
-                          upstream_lock_sha256=hashlib.sha256(lock.read_bytes()).hexdigest() if lock.is_file() else None)
+        provenance.update(
+            model=f"so3lr-tauri-{args.tauri_size or config.get('TAURI_SIZE', 'l')}-{config.get('TAURI_RELEASE', '2606')}",
+            model_license='CC BY-NC 4.0',
+            precision='float64',
+            lr_cutoff_A=config.get('TAURI_LR_CUTOFF', 100.0),
+            so3lr_revision=revision.read_text().strip() if revision.is_file() else None,
+            upstream_lock_sha256=hashlib.sha256(lock.read_bytes()).hexdigest() if lock.is_file() else None,
+        )
     if request['worker'] == 'orbmol':
-        provenance.update(model=f"orbmol-{args.orbmol_version or config.get('ORBMOL_VERSION', 'v2')}", precision='float64')
+        provenance.update(
+            model=f"orbmol-{args.orbmol_version or config.get('ORBMOL_VERSION', 'v2')}",
+            precision='float64',
+        )
     if request['worker'] == 'hyff':
         from hyff_primary import WEIGHTS_SHA256
-        provenance.update(model='hyff-mol-pro-1.5', precision='float32', engine='eager',
-                          weights_sha256=WEIGHTS_SHA256, charge=args.charge,
-                          multiplicity=config.get('MULT', 1))
+        provenance.update(
+            model='hyff-mol-pro-1.5',
+            precision='float32',
+            engine='eager',
+            weights_sha256=WEIGHTS_SHA256,
+            charge=args.charge,
+            multiplicity=config.get('MULT', 1),
+        )
     if request['worker'] == 'upet':
-        provenance.update(model=f"pet-omol-{config.get('UPET_SIZE', 's')}-1.0.0", precision='float64', electronic_state='neutral singlet only')
+        provenance.update(
+            model=f"pet-omol-{config.get('UPET_SIZE', 's')}-1.0.0",
+            precision='float64',
+            electronic_state='neutral singlet only',
+        )
     atomic_json(root / 'worker_environment.json', provenance)
     os.chdir(root)
     run_workflow(args)

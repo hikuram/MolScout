@@ -48,6 +48,9 @@ class ColabBridgeTestCase(unittest.TestCase):
                 "pyscf": "main",
                 "pyscf_high": "main",
                 "so3lr-tauri": "tauri",
+                "upet-omol": "upet",
+                "hyff-mol-pro": "hyff",
+                "unsupported-mlip": "unsupported",
             }
             return {
                 "schema_version": 3,
@@ -155,14 +158,16 @@ class ColabBridgeTestCase(unittest.TestCase):
 
     def test_group_preflight_before_first_publication(self):
         _, good = self.seed_job("good")
-        _, bad = self.seed_job("bad", "so3lr-tauri")
+        _, bad = self.seed_job("bad", "unsupported-mlip")
         with self.assertRaises(ValueError):
             self.bridge.export_jobs_to_colab([good, bad], self.sync_dir)
         self.assertEqual(self.bridge.colab_queue_counts(self.sync_dir)["pending"], 0)
         self.assertEqual(self.db["sess-01", "good"]["status"], "queued")
-        for key, value in (("CROSS_WORKER_MODEL", "pet-omol-l"), ("CROSS_BACKEND_MODELS", ["pet-omol-l"])):
-            with self.assertRaises(ValueError):
-                self.bridge.export_job_to_colab(dict(good, config_overrides={key: value}), self.sync_dir)
+        with self.assertRaises(ValueError):
+            self.bridge.export_job_to_colab(
+                dict(good, config_overrides={"CROSS_BACKEND_MODELS": ["pet-omol-l"]}),
+                self.sync_dir,
+            )
 
     def test_ready_alone_or_wrong_request_never_finalizes(self):
         root, job = self.seed_job("early")
@@ -293,7 +298,7 @@ class ColabBridgeTestCase(unittest.TestCase):
         from unittest.mock import patch
         _, job = self.seed_job("parent")
         self.make_result(self.bridge.export_job_to_colab(job, self.sync_dir))
-        _, child = self.seed_job("child", "so3lr-tauri")
+        _, child = self.seed_job("child", "unsupported-mlip")
         with patch.object(sys.modules["app_core.additional_jobs"], "automatic_evaluation",
                           return_value=child):
             self.assertTrue(self.bridge.sync_colab_results(self.sync_dir)["errors"])
@@ -357,6 +362,158 @@ class ColabBridgeTestCase(unittest.TestCase):
         ready[0].mkdir()
         (ready[0] / "COLAB_INPUT.json").write_text("{}")
         self.assertEqual(colab_runner.find_ready_pending(self.sync_dir), [])
+
+
+
+    def test_multi_mlip_export_and_cross_worker_models_supported(self) -> None:
+        jobs = []
+        for idx, method in enumerate(("so3lr-tauri", "orbmol", "upet-omol", "hyff-mol-pro"), start=1):
+            _, j = self.seed_job(f"multi-{idx}-{method}", method=method, deferred_refine=True)
+            j["config_overrides"] = {"CROSS_WORKER_MODEL": "tauri-l" if method != "so3lr-tauri" else "pet-omol-l"}
+            self.save_job_fn(j)
+            jobs.append(j)
+        exported = self.bridge.export_jobs_to_colab(jobs, self.sync_dir)
+        self.assertEqual(len(exported), 4)
+        self.assertEqual(self.bridge.colab_queue_counts(self.sync_dir)["pending"], 4)
+        self.assertEqual(
+            [j["worker_kind"] for j in exported],
+            ["tauri", "orbmol", "upet", "hyff"],
+        )
+
+    def test_dynamic_env_switching_for_heterogeneous_primary_and_refinement(self) -> None:
+        import colab_env_manager
+        import colab_runner
+
+        mock_repo = self.tmp_path / "mock_repo"
+        (mock_repo / "app" / "app_core").mkdir(parents=True)
+        (mock_repo / "core").mkdir(parents=True)
+        (mock_repo / "app" / "app_core" / "__init__.py").write_text("", encoding="utf-8")
+        (mock_repo / "app" / "app_core" / "container_worker.py").write_text(
+            "import json, os, sys\n"
+            "from pathlib import Path\n"
+            "r = Path(sys.argv[1])\n"
+            "(r / 'run_output').mkdir(exist_ok=True)\n"
+            "info = {\n"
+            "  'worker': os.environ.get('MOLSCOUT_WORKER_KIND'),\n"
+            "  'jax_x64': os.environ.get('JAX_ENABLE_X64'),\n"
+            "  'xla_prealloc': os.environ.get('XLA_PYTHON_CLIENT_PREALLOCATE'),\n"
+            "  'upet_dir': os.environ.get('MOLSCOUT_UPET_CHECKPOINT_DIR'),\n"
+            "  'hyff_home': os.environ.get('HYFF_HOME'),\n"
+            "  'path_head': os.environ.get('PATH', '').split(':')[0],\n"
+            "}\n"
+            "(r / 'run_output' / 'primary_env.json').write_text(json.dumps(info), encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+        (mock_repo / "app" / "app_core" / "refinement_runner.py").write_text(
+            "import json, os, sys\n"
+            "from pathlib import Path\n"
+            "r = Path(sys.argv[1])\n"
+            "info = {\n"
+            "  'worker': os.environ.get('MOLSCOUT_WORKER_KIND'),\n"
+            "  'cupy': os.environ.get('CUPY_ACCELERATORS'),\n"
+            "  'path_head': os.environ.get('PATH', '').split(':')[0],\n"
+            "}\n"
+            "(r / 'run_output' / 'refine_env.json').write_text(json.dumps(info), encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+
+        for method, expected_worker, expected_env_key in (
+            ("so3lr-tauri", "tauri", "tauri"),
+            ("upet-omol", "upet", "upet"),
+            ("hyff-mol-pro", "hyff", "hyff"),
+        ):
+            root, job = self.seed_job(f"relay-{expected_worker}", method=method, deferred_refine=True)
+            self.bridge.export_job_to_colab(job, self.sync_dir)
+            ready = colab_runner.find_ready_pending(self.sync_dir)
+            self.assertEqual(len(ready), 1)
+
+            resolved_calls: list[str] = []
+
+            def fake_resolver(worker_kind: str, req: dict) -> tuple[Path, Path]:
+                resolved_calls.append(worker_kind)
+                env_key = colab_env_manager.env_key_for_worker(worker_kind)
+                fake_dir = self.tmp_path / "envs" / env_key
+                (fake_dir / "bin").mkdir(parents=True, exist_ok=True)
+                return fake_dir, Path(sys.executable)
+
+            stage_out, code = colab_runner.process_one_bundle(
+                pending_bundle=ready[0],
+                drive_root=self.sync_dir,
+                repo_dir=mock_repo,
+                work_root=self.tmp_path / "colab_work",
+                env_resolver=fake_resolver,
+            )
+            self.assertEqual((stage_out, code), ("done", 0))
+            self.assertEqual(resolved_calls, [expected_worker, "main"])
+
+            summary = self.bridge.sync_colab_results(self.sync_dir, delete_after_import=True)
+            self.assertEqual(len(summary["imported"]), 1)
+
+            primary_info = json.loads((root / "run_output" / "primary_env.json").read_text(encoding="utf-8"))
+            refine_info = json.loads((root / "run_output" / "refine_env.json").read_text(encoding="utf-8"))
+            self.assertEqual(primary_info["worker"], expected_worker)
+            self.assertTrue(primary_info["path_head"].endswith(f"envs/{expected_env_key}/bin"))
+            if expected_worker == "tauri":
+                self.assertEqual(primary_info["jax_x64"], "true")
+                self.assertEqual(primary_info["xla_prealloc"], "false")
+            elif expected_worker == "upet":
+                self.assertTrue(primary_info["upet_dir"].endswith("cache/upet_models/models"))
+            elif expected_worker == "hyff":
+                self.assertTrue(primary_info["hyff_home"].endswith("cache/hyff"))
+
+            self.assertEqual(refine_info["worker"], "main")
+            self.assertEqual(refine_info["cupy"], "cutensor,cub")
+            self.assertTrue(refine_info["path_head"].endswith("envs/orbmol_gpu4pyscf/bin"))
+
+    def test_auto_setup_invokes_env_manager_with_upet_size_and_heartbeat(self) -> None:
+        from unittest.mock import patch
+        import colab_env_manager
+        import colab_runner
+
+        mock_repo = self.tmp_path / "mock_repo_upet"
+        (mock_repo / "app" / "app_core").mkdir(parents=True)
+        (mock_repo / "core").mkdir(parents=True)
+        (mock_repo / "app" / "app_core" / "__init__.py").write_text("", encoding="utf-8")
+        (mock_repo / "app" / "app_core" / "container_worker.py").write_text(
+            "import sys; from pathlib import Path\n"
+            "(Path(sys.argv[1]) / 'run_output').mkdir(exist_ok=True)\n",
+            encoding="utf-8",
+        )
+
+        root, job = self.seed_job("upet-large", method="upet-omol", deferred_refine=False)
+        (root / "submitted_config.json").write_text(
+            json.dumps({"CALC_TYPE": "upet-omol", "UPET_SIZE": "l"}) + "\n",
+            encoding="utf-8",
+        )
+        self.bridge.export_job_to_colab(job, self.sync_dir)
+        ready = colab_runner.find_ready_pending(self.sync_dir)
+
+        seen_calls: list[dict] = []
+
+        def fake_ensure(env_key: str, **kwargs):
+            seen_calls.append({"env_key": env_key, "upet_sizes": tuple(kwargs.get("upet_sizes", ()))})
+            if kwargs.get("heartbeat_cb"):
+                kwargs["heartbeat_cb"]()
+            fake_dir = self.tmp_path / "auto_envs" / env_key
+            return colab_env_manager.EnvSpec(
+                env_key=env_key,
+                env_dir=fake_dir,
+                python_bin=Path(sys.executable),
+                archive_name=f"{env_key}.tar.zst",
+                archive_targets=(fake_dir,),
+            )
+
+        with patch.object(colab_runner, "ensure_environment", side_effect=fake_ensure):
+            stage_out, code = colab_runner.process_one_bundle(
+                pending_bundle=ready[0],
+                drive_root=self.sync_dir,
+                repo_dir=mock_repo,
+                env_root=self.tmp_path / "auto_envs",
+                work_root=self.tmp_path / "colab_work",
+                auto_setup=True,
+            )
+        self.assertEqual((stage_out, code), ("done", 0))
+        self.assertEqual(seen_calls, [{"env_key": "upet", "upet_sizes": ("l",)}])
 
 
 if __name__ == "__main__":

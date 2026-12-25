@@ -26,8 +26,8 @@ from .worker_contract import REQUEST, STATUS, atomic_json, make_request, read_js
 DEFAULT_COLAB_SYNC_DIR = "/opt/MolScout/colab_sync"
 COLAB_LOCK_FILE = LOCK_DIR / "colab_sync.lock"
 COLAB_ACTIVE_STATUSES = {"colab_pending", "colab_running"}
-COLAB_SUPPORTED_WORKERS = {"orbmol", "main", "legacy"}
-COLAB_SUPPORTED_UI_METHODS = ("orbmol", "pyscf", "pyscf_high")
+COLAB_SUPPORTED_WORKERS = {"orbmol", "tauri", "upet", "hyff", "main", "legacy"}
+COLAB_SUPPORTED_UI_METHODS = ("so3lr-tauri", "orbmol", "upet-omol", "hyff-mol-pro", "pyscf", "pyscf_high")
 COLAB_EXPORT_SKIP_NAMES = {
     "run_output",
     "stdout.log",
@@ -222,13 +222,19 @@ def validate_colab_method(method: str, config: dict) -> None:
 
     supported = {*COLAB_SUPPORTED_UI_METHODS, "orbmol+alpb"}
     if method not in supported:
-        raise ValueError(f"Colab does not support {method!r}. Select OrbMol or PySCF.")
+        raise ValueError(
+            f"Colab does not support {method!r}. "
+            "Select SO3LR Tauri, OrbMol, PET-OMol, HyFF-Mol-Pro, or PySCF."
+        )
     if config.get("SCAN_MF_ON") and config.get("SCAN_MF_MLIP_CALC_TYPE", "orbmol") not in {"orbmol", "orbmol+alpb"}:
         raise ValueError("Colab MF-SCAN requires an OrbMol guide.")
     if config.get("CROSS_BACKEND_MODELS"):
-        raise ValueError("Legacy PET cross-backend evaluation is unavailable on Colab.")
+        raise ValueError(
+            "Legacy inline PET cross-backend evaluation is unavailable on Colab. "
+            "Use independent cross-worker evaluation instead."
+        )
     model = config.get("CROSS_WORKER_MODEL")
-    if model not in (None, "", "none") and model_spec(model)[0] != "orbmol":
+    if model not in (None, "", "none") and model_spec(model)[0] not in supported:
         raise ValueError(f"Colab does not support automatic evaluation with {model!r}.")
     if config.get("REFINE_ENERGY_ON") and config.get("REFINE_CALC_TYPE", "pyscf_high") not in supported:
         raise ValueError("Unsupported Colab refinement method.")

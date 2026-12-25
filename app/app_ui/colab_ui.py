@@ -90,7 +90,8 @@ def render_colab_submit_banner() -> None:
     mode_label = t("Colab-only mode") if colab_mode() == "only" else t("Colab sync mode ON")
     st.info(
         f"Jobs will be exported to `{sync_dir}/queue/pending` "
-        "(supported backends: `orbmol`, `orbmol+alpb`, `pyscf`, `pyscf_high`, MF-SCAN).",
+        "(supported backends: `so3lr-tauri`, `orbmol`, `orbmol+alpb`, `upet-omol`, "
+        "`hyff-mol-pro`, `pyscf`, `pyscf_high`, MF-SCAN).",
         icon=":material/cloud_upload:",
     )
     st.caption(mode_label)

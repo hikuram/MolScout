@@ -1,8 +1,9 @@
-"""Google Colab Drive-queue runner for MolScout (OrbMol + GPU4PySCF).
+"""Google Colab Drive-queue runner for MolScout (Multi-MLIP + GPU4PySCF).
 
 Reads v3 execution_request.json bundles exported by the on-prem MolScout GUI,
-runs them on local Colab SSD using the isolated uv virtualenv, and writes
-results back to Drive (done/ or failed/) with a final COLAB_READY.json marker.
+selects (and restores or builds on demand) the matching isolated Python 3.12
+environment for each stage, runs them on local Colab SSD, and writes results
+back to Drive (done/ or failed/) with a final COLAB_READY.json marker.
 """
 from __future__ import annotations
 
@@ -16,8 +17,20 @@ import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Callable
 
-SUPPORTED_WORKERS = {"orbmol", "main", "legacy"}
+from colab_env_manager import (
+    DEFAULT_ENV_ROOT,
+    DEFAULT_SO3LR_REF,
+    DEFAULT_TAURI_ROOT,
+    WORKER_TO_ENV,
+    build_worker_env,
+    ensure_environment,
+    env_key_for_worker,
+    get_env_spec,
+)
+
+SUPPORTED_WORKERS = set(WORKER_TO_ENV)
 
 
 def now_iso() -> str:
@@ -31,38 +44,100 @@ def write_json_atomic(path: Path, payload: dict) -> None:
     os.replace(tmp, path)
 
 
-def build_worker_env(
+def _read_request_config(work_dir: Path, req: dict) -> dict:
+    args = req.get("arguments") or {}
+    cfg_rel = args.get("config")
+    candidates = []
+    if cfg_rel:
+        candidates.append(work_dir / cfg_rel)
+    candidates.extend([work_dir / "runtime_config.json", work_dir / "submitted_config.json"])
+    for path in candidates:
+        if path.is_file():
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    return data
+            except (OSError, json.JSONDecodeError):
+                pass
+    return {}
+
+
+def _requested_upet_sizes(work_dir: Path, req: dict) -> tuple[str, ...]:
+    cfg = _read_request_config(work_dir, req)
+    size = str(cfg.get("UPET_SIZE") or "s").strip().lower()
+    return (size,) if size in {"s", "l"} else ("s",)
+
+
+def _push_heartbeat(running_dir: Path, stdout_log: Path, req: dict, stage: str) -> None:
+    from app_core.colab_transfer import STATUS
+
+    try:
+        write_json_atomic(
+            running_dir / STATUS,
+            {
+                "schema_version": 1,
+                "request_id": req["request_id"],
+                "phase": "running",
+                "stage": stage,
+                "updated_at": now_iso(),
+            },
+        )
+        if stdout_log.is_file():
+            shutil.copy2(stdout_log, running_dir / "stdout.log")
+    except OSError as exc:
+        print(f"[Colab] Heartbeat delayed: {exc}", flush=True)
+
+
+def _preflight_deferred_pyscf_profile(
     *,
+    work_dir: Path,
+    req: dict,
     repo_dir: Path,
     drive_root: Path,
-    worker_kind: str,
-    env_dir: Path,
-) -> dict[str, str]:
-    env = os.environ.copy()
-    env.update(
-        {
-            "PYTHONPATH": f"{repo_dir / 'app'}:{repo_dir / 'core'}",
-            "MOLSCOUT_WORKER_KIND": worker_kind,
-            "MOLSCOUT_COLAB_RUNNER": "1",
-            "SELLA_DISABLE_GPU": "1",
-            "MPLBACKEND": "Agg",
-            "PYTHONUNBUFFERED": "1",
-            "CUPY_ACCELERATORS": "cutensor,cub",
-            "HF_HOME": str(drive_root / "cache" / "huggingface"),
-            "TORCH_HOME": str(drive_root / "cache" / "torch"),
-            "PATH": f"{env_dir / 'bin'}:{env.get('PATH', '')}",
-        }
+    main_env_dir: Path,
+    stdout_log: Path,
+    running_dir: Path,
+) -> int:
+    """Validate pyscf_config.json before spending time on a non-PySCF primary MLIP."""
+    py = main_env_dir / "bin" / "python"
+    if not py.exists() or not (work_dir / "pyscf_config.json").is_file():
+        return 0
+    cfg = _read_request_config(work_dir, req)
+    method = str(cfg.get("REFINE_CALC_TYPE") or "pyscf_high")
+    if method not in {"pyscf", "pyscf_high"}:
+        return 0
+
+    check_code = (
+        "import sys; from pathlib import Path; "
+        "from app_core.worker_contract import atomic_json, read_json; "
+        "from input_validation import split_issues, validate_pyscf_config_for_save; "
+        "p = Path(sys.argv[1]) / 'pyscf_config.json'; "
+        "s = read_json(p); "
+        "errs, warns = split_issues(validate_pyscf_config_for_save(s, profiles=(sys.argv[2],))); "
+        "[print(w, flush=True) for w in warns]; "
+        "if errs: raise SystemExit('\\n'.join(errs)); "
+        "atomic_json(p, s)"
     )
-    lib_candidates = []
-    for sp in (env_dir / "lib").glob("python*/site-packages"):
-        for pattern in ("nvidia/cutensor/lib", "cutensor/lib", "tblite.libs"):
-            cand = sp / pattern
-            if cand.is_dir():
-                lib_candidates.append(str(cand))
-    if lib_candidates:
-        existing = env.get("LD_LIBRARY_PATH", "")
-        env["LD_LIBRARY_PATH"] = ":".join(lib_candidates + ([existing] if existing else []))
-    return env
+    env = build_worker_env(
+        repo_dir=repo_dir,
+        drive_root=drive_root,
+        worker_kind="main",
+        env_dir=main_env_dir,
+    )
+    stdout_log.parent.mkdir(parents=True, exist_ok=True)
+    with stdout_log.open("a", encoding="utf-8") as handle:
+        handle.write(f"--- Colab stage: preflight_pyscf ({now_iso()}) ---\n")
+        handle.flush()
+        proc = subprocess.run(
+            [str(py), "-c", check_code, str(work_dir), method],
+            cwd=str(work_dir),
+            env=env,
+            stdout=handle,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+    _push_heartbeat(running_dir, stdout_log, req, "preflight_pyscf")
+    return int(proc.returncode)
 
 
 def run_stage_subprocess(
@@ -78,7 +153,6 @@ def run_stage_subprocess(
     append_log: bool = False,
     heartbeat_sec: float = 15.0,
 ) -> int:
-    from app_core.colab_transfer import STATUS
     mode = "a" if append_log else "w"
     stdout_log.parent.mkdir(parents=True, exist_ok=True)
     with stdout_log.open(mode, encoding="utf-8") as handle:
@@ -100,24 +174,74 @@ def run_stage_subprocess(
             ret = proc.poll()
             now = time.monotonic()
             if ret is None and (now - last_push) >= heartbeat_sec:
-                try:
-                    write_json_atomic(
-                        running_dir / STATUS,
-                        {
-                            "schema_version": 1,
-                            "request_id": req["request_id"],
-                            "phase": "running",
-                            "stage": stage,
-                            "updated_at": now_iso(),
-                        },
-                    )
-                    shutil.copy2(stdout_log, running_dir / "stdout.log")
-                except OSError as exc:
-                    print(f"[Colab] Heartbeat delayed: {exc}", flush=True)
+                _push_heartbeat(running_dir, stdout_log, req, stage)
                 last_push = now
             if ret is not None:
                 return int(ret)
             time.sleep(2.0)
+
+
+def _resolve_stage_env(
+    *,
+    worker_kind: str,
+    drive_root: Path,
+    work_dir: Path,
+    req: dict,
+    running_dir: Path,
+    stdout_log: Path,
+    env_dir: Path | None,
+    env_root: Path,
+    tauri_root: Path,
+    python_bin: Path | None,
+    auto_setup: bool,
+    install_tblite: bool,
+    so3lr_ref: str,
+    rebuild_envs: set[str],
+    env_resolver: Callable[[str, dict], tuple[Path, Path]] | None,
+) -> tuple[Path, Path]:
+    """Return (resolved_env_dir, resolved_python_bin) for the requested worker kind."""
+    env_key = env_key_for_worker(worker_kind)
+    if env_resolver is not None:
+        return env_resolver(worker_kind, req)
+
+    if python_bin is not None:
+        return (env_dir or env_root / env_key), python_bin
+
+    main_env = env_dir if env_dir is not None else (env_root / "orbmol_gpu4pyscf")
+    spec = get_env_spec(
+        env_key,
+        env_root=env_root,
+        main_env_dir=main_env,
+        tauri_root=tauri_root,
+    )
+    if not auto_setup:
+        return spec.env_dir, spec.python_bin
+
+    setup_stage = f"setup_{env_key}"
+    force_rebuild = env_key in rebuild_envs
+    upet_sizes = _requested_upet_sizes(work_dir, req) if env_key == "upet" else ("s",)
+
+    stdout_log.parent.mkdir(parents=True, exist_ok=True)
+    with stdout_log.open("a", encoding="utf-8") as handle:
+        if force_rebuild or not spec.python_bin.exists():
+            handle.write(f"\n--- Colab stage: {setup_stage} ({now_iso()}) ---\n")
+            handle.flush()
+            _push_heartbeat(running_dir, stdout_log, req, setup_stage)
+        ensured = ensure_environment(
+            env_key,
+            drive_root=drive_root,
+            env_root=env_root,
+            main_env_dir=main_env,
+            tauri_root=tauri_root,
+            rebuild=force_rebuild,
+            install_tblite=install_tblite,
+            so3lr_ref=so3lr_ref,
+            upet_sizes=upet_sizes,
+            log_handle=handle,
+            heartbeat_cb=lambda: _push_heartbeat(running_dir, stdout_log, req, setup_stage),
+        )
+    rebuild_envs.discard(env_key)
+    return ensured.env_dir, ensured.python_bin
 
 
 def process_one_bundle(
@@ -125,11 +249,23 @@ def process_one_bundle(
     pending_bundle: Path,
     drive_root: Path,
     repo_dir: Path,
-    env_dir: Path,
+    env_dir: Path | None = None,
     work_root: Path,
     python_bin: Path | None = None,
+    env_root: Path | None = None,
+    tauri_root: Path = DEFAULT_TAURI_ROOT,
+    auto_setup: bool = False,
+    install_tblite: bool = True,
+    so3lr_ref: str = DEFAULT_SO3LR_REF,
+    rebuild_envs: set[str] | None = None,
+    env_resolver: Callable[[str, dict], tuple[Path, Path]] | None = None,
 ) -> tuple[str, int]:
     from app_core.colab_transfer import RESULT_MARKER, STATUS, IncompleteTransfer, pack, read_marker, unpack
+
+    resolved_env_root = env_root if env_root is not None else (
+        env_dir.parent if env_dir is not None else DEFAULT_ENV_ROOT
+    )
+    active_rebuilds = rebuild_envs if rebuild_envs is not None else set()
 
     queue = drive_root / "queue"
     running_dir = queue / "running" / pending_bundle.name
@@ -170,6 +306,7 @@ def process_one_bundle(
     worker = req.get("worker")
     stdout_log = work_dir / "stdout.log"
     error_msg = ""
+    exit_code = 0
     try:
         write_json_atomic(running_dir / STATUS, {
             "schema_version": 1, "request_id": rid, "phase": "running",
@@ -177,20 +314,73 @@ def process_one_bundle(
         })
         if worker not in SUPPORTED_WORKERS:
             raise ValueError(f"Unsupported Colab worker {worker!r}")
+
+        # Fail fast on invalid PySCF profiles when deferred DFT refinement is requested
+        # and the main (GPU4PySCF) environment is already available on local SSD.
+        if req.get("deferred_refine") and auto_setup and env_resolver is None and python_bin is None:
+            main_spec = get_env_spec(
+                "orbmol_gpu4pyscf",
+                env_root=resolved_env_root,
+                main_env_dir=env_dir,
+                tauri_root=tauri_root,
+            )
+            exit_code = _preflight_deferred_pyscf_profile(
+                work_dir=work_dir,
+                req=req,
+                repo_dir=repo_dir,
+                drive_root=drive_root,
+                main_env_dir=main_spec.env_dir,
+                stdout_log=stdout_log,
+                running_dir=running_dir,
+            )
+
         stages = [("primary", worker, "app_core.container_worker")]
         if req.get("deferred_refine"):
             stages.append(("refinement", "main", "app_core.refinement_runner"))
-        for stage, kind, module in stages:
-            print(f"[Colab] {pending_bundle.name} | {kind} | {stage}", flush=True)
-            env = build_worker_env(repo_dir=repo_dir, drive_root=drive_root,
-                                   worker_kind=kind, env_dir=env_dir)
-            exit_code = run_stage_subprocess(
-                python_bin=python_bin or env_dir / "bin" / "python", module_name=module,
-                work_dir=work_dir, running_dir=running_dir, stdout_log=stdout_log,
-                env=env, req=req, stage=stage, append_log=stage == "refinement",
-            )
-            if exit_code:
-                break
+
+        if exit_code == 0:
+            for idx, (stage, kind, module) in enumerate(stages):
+                stage_env_dir, stage_python = _resolve_stage_env(
+                    worker_kind=kind,
+                    drive_root=drive_root,
+                    work_dir=work_dir,
+                    req=req,
+                    running_dir=running_dir,
+                    stdout_log=stdout_log,
+                    env_dir=env_dir,
+                    env_root=resolved_env_root,
+                    tauri_root=tauri_root,
+                    python_bin=python_bin,
+                    auto_setup=auto_setup,
+                    install_tblite=install_tblite,
+                    so3lr_ref=so3lr_ref,
+                    rebuild_envs=active_rebuilds,
+                    env_resolver=env_resolver,
+                )
+                print(
+                    f"[Colab] {pending_bundle.name} | {kind} ({env_key_for_worker(kind)}) | {stage}",
+                    flush=True,
+                )
+                env = build_worker_env(
+                    repo_dir=repo_dir,
+                    drive_root=drive_root,
+                    worker_kind=kind,
+                    env_dir=stage_env_dir,
+                )
+                append_log = idx > 0 or stdout_log.is_file()
+                exit_code = run_stage_subprocess(
+                    python_bin=stage_python,
+                    module_name=module,
+                    work_dir=work_dir,
+                    running_dir=running_dir,
+                    stdout_log=stdout_log,
+                    env=env,
+                    req=req,
+                    stage=stage,
+                    append_log=append_log,
+                )
+                if exit_code:
+                    break
     except Exception as exc:
         exit_code = 1
         error_msg = f"{type(exc).__name__}: {exc}"
@@ -237,19 +427,51 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--drive-root", type=Path, required=True)
     parser.add_argument("--repo-dir", type=Path, required=True)
-    parser.add_argument("--env-dir", type=Path, required=True)
+    parser.add_argument(
+        "--env-dir",
+        type=Path,
+        default=None,
+        help="Optional override for the primary orbmol_gpu4pyscf environment directory",
+    )
+    parser.add_argument(
+        "--env-root",
+        type=Path,
+        default=DEFAULT_ENV_ROOT,
+        help="Base directory for isolated MLIP virtual environments",
+    )
+    parser.add_argument("--tauri-root", type=Path, default=DEFAULT_TAURI_ROOT)
+    parser.add_argument("--so3lr-ref", default=os.environ.get("MOLSCOUT_SO3LR_REF", DEFAULT_SO3LR_REF))
+    parser.add_argument("--no-tblite", action="store_true", help="Skip installing tblite when building main env")
+    parser.add_argument(
+        "--no-auto-setup",
+        action="store_true",
+        help="Disable on-demand restore/build of missing MLIP environments",
+    )
+    parser.add_argument(
+        "--rebuild-envs",
+        nargs="*",
+        default=[],
+        help="Environment keys to force-rebuild on first use (e.g. tauri upet hyff)",
+    )
     parser.add_argument("--work-root", type=Path, default=Path("/content/molscout_work"))
     parser.add_argument("--poll-seconds", type=float, default=15.0)
     parser.add_argument("--run-once", action="store_true", help="Drain current pending queue and exit")
     args = parser.parse_args()
     sys.path.insert(0, str(args.repo_dir.resolve() / "app"))
+    sys.path.insert(0, str(args.repo_dir.resolve() / "colab"))
 
     for sub in ("pending", "running", "done", "failed"):
         (args.drive_root / "queue" / sub).mkdir(parents=True, exist_ok=True)
 
+    env_root = args.env_root
+    if args.env_dir is not None and args.env_root == DEFAULT_ENV_ROOT:
+        env_root = args.env_dir.parent
+    rebuild_set = {name.strip() for name in args.rebuild_envs if name.strip()}
+
     print(
         f"[Colab] Watching {args.drive_root / 'queue' / 'pending'} "
-        f"(run_once={args.run_once}, poll={args.poll_seconds}s)",
+        f"(workers={sorted(SUPPORTED_WORKERS)}, auto_setup={not args.no_auto_setup}, "
+        f"run_once={args.run_once}, poll={args.poll_seconds}s)",
         flush=True,
     )
     processed = 0
@@ -264,7 +486,13 @@ def main() -> int:
                         drive_root=args.drive_root,
                         repo_dir=args.repo_dir,
                         env_dir=args.env_dir,
+                        env_root=env_root,
+                        tauri_root=args.tauri_root,
                         work_root=args.work_root,
+                        auto_setup=not args.no_auto_setup,
+                        install_tblite=not args.no_tblite,
+                        so3lr_ref=args.so3lr_ref,
+                        rebuild_envs=rebuild_set,
                     )
                     processed += int(state in {"failed", "done"})
                     failures += int(state == "failed")

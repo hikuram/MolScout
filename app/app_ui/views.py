@@ -1715,7 +1715,9 @@ def render_method_live_controls(
             previous = st.session_state.get(method_key)
             if previous:
                 st.caption(f"{previous} is unavailable on Colab. Check the selected method before submitting.")
-            st.session_state[method_key] = "orbmol"
+            st.session_state[method_key] = (
+                DEFAULT_METHOD if DEFAULT_METHOD in ui_method_options else ui_method_options[0]
+            )
     else:
         ui_method_options = [m for m in METHOD_OPTIONS if m != "orbmol+alpb"]
     alpb_options = ["None", *ALPB_TO_SMD_SOLVENT]
@@ -3580,7 +3582,7 @@ def render_job_submission(session: dict) -> None:
 
         additional_methods = []
         extra_orbmol_version, extra_tauri_size, extra_upet_size = "v2", "l", "s"
-        if mode == "reactant_product" and not mf_scan_requested and method in MLIP_METHODS and not is_colab_mode():
+        if mode == "reactant_product" and not mf_scan_requested and method in MLIP_METHODS:
             extra_key = f"{session_id}_additional_primary_{method}"
             additional_methods = st.multiselect(
                 "Additional Primary methods (independent jobs)",
@@ -3878,8 +3880,6 @@ def submit_path(*,
         extra_orbmol_version=extra_orbmol_version, extra_tauri_size=extra_tauri_size, extra_upet_size=extra_upet_size)
     if mf_scan_active:
         specs = [(effective_method, specs[0][1])]
-    if additional_methods and is_colab_mode():
-        errors.append("Multiple Primary methods are unavailable on Colab.")
     if additional_methods and (not do_path or (not cross_worker_mode and (do_refine or selected_cross_backend_models(cross_backend_settings)))):
         errors.append("Multiple Primary methods require Initial Path; additional evaluation requires container execution.")
     for candidate, overrides in specs:
@@ -4065,10 +4065,14 @@ def submit_path(*,
             errors.append(f"Input validation failed: {exc}")
 
     if is_colab_mode():
-        try:
-            validate_colab_method(effective_method, {**validation_config, **cross_backend_overrides})
-        except ValueError as exc:
-            errors.append(str(exc))
+        for candidate_method, candidate_overrides in specs:
+            try:
+                validate_colab_method(
+                    candidate_method,
+                    {**validation_config, **candidate_overrides, **cross_backend_overrides},
+                )
+            except ValueError as exc:
+                errors.append(str(exc))
     if do_vib and fixed_atoms:
         validation_warnings.append(t("Fixed atoms are excluded from displacements. Free-molecule thermochemistry will be skipped."))
     if errors:
