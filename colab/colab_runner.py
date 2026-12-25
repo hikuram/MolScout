@@ -28,6 +28,7 @@ from colab_env_manager import (
     ensure_environment,
     env_key_for_worker,
     get_env_spec,
+    is_env_ready,
 )
 
 SUPPORTED_WORKERS = set(WORKER_TO_ENV)
@@ -223,7 +224,7 @@ def _resolve_stage_env(
 
     stdout_log.parent.mkdir(parents=True, exist_ok=True)
     with stdout_log.open("a", encoding="utf-8") as handle:
-        if force_rebuild or not spec.python_bin.exists():
+        if force_rebuild or not is_env_ready(spec):
             handle.write(f"\n--- Colab stage: {setup_stage} ({now_iso()}) ---\n")
             handle.flush()
             _push_heartbeat(running_dir, stdout_log, req, setup_stage)

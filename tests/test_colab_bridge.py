@@ -516,5 +516,81 @@ class ColabBridgeTestCase(unittest.TestCase):
         self.assertEqual(seen_calls, [{"env_key": "upet", "upet_sizes": ("l",)}])
 
 
+
+    def test_partial_hyff_venv_is_detected_cleaned_and_rebuilt(self) -> None:
+        from unittest.mock import patch
+        import colab_env_manager as mgr
+
+        env_root = self.tmp_path / "envs"
+        drive_root = self.tmp_path / "drive"
+        spec = mgr.get_env_spec("hyff", env_root=env_root)
+        # Simulate a half-built venv left over from a failed build (bin/python exists, hyff missing)
+        (spec.env_dir / "bin").mkdir(parents=True)
+        spec.python_bin.symlink_to(sys.executable)
+        self.assertFalse(mgr.is_env_ready(spec))
+
+        built: list[str] = []
+
+        def fake_build_hyff(s, d, **kw):
+            built.append(s.env_key)
+            self.assertFalse(s.env_dir.exists(), "Partial directory must be cleaned before rebuild")
+            (s.env_dir / "bin").mkdir(parents=True)
+            s.python_bin.symlink_to(sys.executable)
+            (s.env_dir / "bin" / "hyff").write_text("#!/bin/sh\n", encoding="utf-8")
+
+        with (
+            patch.object(mgr, "ensure_system_deps"),
+            patch.object(mgr, "_build_hyff", side_effect=fake_build_hyff),
+            patch.object(mgr, "_archive_environment", return_value=drive_root / "envs" / "hyff.tar.zst"),
+        ):
+            out = mgr.ensure_environment("hyff", drive_root=drive_root, env_root=env_root)
+        self.assertEqual(built, ["hyff"])
+        self.assertTrue(mgr.is_env_ready(out))
+
+    def test_failed_build_cleans_up_partial_venv(self) -> None:
+        from unittest.mock import patch
+        import colab_env_manager as mgr
+
+        env_root = self.tmp_path / "envs_fail"
+        drive_root = self.tmp_path / "drive_fail"
+
+        def failing_build(s, d, **kw):
+            (s.env_dir / "bin").mkdir(parents=True)
+            s.python_bin.symlink_to(sys.executable)
+            raise RuntimeError("simulated install failure")
+
+        with (
+            patch.object(mgr, "ensure_system_deps"),
+            patch.object(mgr, "_build_hyff", side_effect=failing_build),
+        ):
+            with self.assertRaises(RuntimeError):
+                mgr.ensure_environment("hyff", drive_root=drive_root, env_root=env_root)
+        spec = mgr.get_env_spec("hyff", env_root=env_root)
+        self.assertFalse(spec.env_dir.exists())
+
+    def test_download_hyff_source_extracts_subdirectory(self) -> None:
+        from unittest.mock import patch
+        import shutil
+        import tarfile
+        import colab_env_manager as mgr
+
+        sample_tar = self.tmp_path / "sample_hyra.tar.gz"
+        src_tree = self.tmp_path / "src_tree" / "Hyra-results-abc" / "AI4Science" / "hyff"
+        src_tree.mkdir(parents=True)
+        (src_tree / "pyproject.toml").write_text("[project]\nname='hyff'\n", encoding="utf-8")
+        with tarfile.open(sample_tar, "w:gz") as tf:
+            tf.add(self.tmp_path / "src_tree" / "Hyra-results-abc", arcname="Hyra-results-abc")
+
+        def fake_urlretrieve(url, filename):
+            shutil.copyfile(sample_tar, filename)
+            return filename, None
+
+        dest = self.tmp_path / "dl"
+        dest.mkdir()
+        with patch.object(mgr.urllib.request, "urlretrieve", side_effect=fake_urlretrieve):
+            pkg_dir = mgr._download_hyff_source("abc", dest)
+        self.assertTrue((pkg_dir / "pyproject.toml").is_file())
+
+
 if __name__ == "__main__":
     unittest.main()

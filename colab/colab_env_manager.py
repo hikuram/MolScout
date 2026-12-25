@@ -17,7 +17,10 @@ import os
 import re
 import shutil
 import subprocess
+import tarfile
+import tempfile
 import time
+import urllib.request
 from pathlib import Path
 from typing import Callable, Iterable, Sequence
 
@@ -91,6 +94,14 @@ TAURI_EXTRA_PACKAGES: tuple[str, ...] = (
 )
 
 APT_MARKER = Path("/tmp/.molscout_colab_apt_ready")
+READY_MARKER_NAME = ".molscout_env_ready"
+
+ENV_IMPORT_PROBES: dict[str, str] = {
+    "orbmol_gpu4pyscf": "import orb_models, pyscf",
+    "tauri": "import so3lr",
+    "upet": "import upet",
+    "hyff": "import hyff",
+}
 
 
 @dataclass(frozen=True)
@@ -148,6 +159,55 @@ def get_env_spec(
             archive_targets=(target,),
         )
     raise ValueError(f"Unknown Colab environment key: {env_key!r}")
+
+
+def _ready_marker_path(spec: EnvSpec) -> Path:
+    return spec.env_dir / READY_MARKER_NAME
+
+
+def _cleanup_env_targets(spec: EnvSpec) -> None:
+    for target in spec.archive_targets:
+        if target.is_dir():
+            shutil.rmtree(target, ignore_errors=True)
+        elif target.is_file() or target.is_symlink():
+            target.unlink(missing_ok=True)
+
+
+def _mark_env_ready(spec: EnvSpec) -> None:
+    _ready_marker_path(spec).write_text(f"{spec.env_key}\n", encoding="utf-8")
+
+
+def is_env_ready(spec: EnvSpec) -> bool:
+    """Return True only when the venv exists AND its key backend package is importable.
+
+    Prevents a half-built environment left behind by a failed setup from being
+    mistaken for a healthy environment on subsequent jobs.
+    """
+    if not spec.python_bin.exists():
+        return False
+    if spec.env_key == "hyff" and not (spec.env_dir / "bin" / "hyff").is_file():
+        return False
+    if _ready_marker_path(spec).is_file():
+        return True
+    probe = ENV_IMPORT_PROBES.get(spec.env_key)
+    if not probe:
+        return True
+    try:
+        res = subprocess.run(
+            [str(spec.python_bin), "-c", probe],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if res.returncode == 0:
+        try:
+            _mark_env_ready(spec)
+        except OSError:
+            pass
+        return True
+    return False
 
 
 def env_archive_path(drive_root: Path, env_key: str) -> Path:
@@ -393,9 +453,10 @@ def _restore_environment(
         heartbeat_cb=heartbeat_cb,
     )
     repair_venv_python_symlink(spec.env_dir, log_handle=log_handle, heartbeat_cb=heartbeat_cb)
-    if not spec.python_bin.exists():
+    if not is_env_ready(spec):
+        _cleanup_env_targets(spec)
         raise RuntimeError(
-            f"Restored cache {archive} does not contain {spec.python_bin}. "
+            f"Restored cache {archive} is incomplete or broken for '{spec.env_key}'. "
             f"Rebuild with REBUILD_ENVS=['{spec.env_key}']."
         )
     if spec.env_key == "orbmol_gpu4pyscf":
@@ -705,6 +766,47 @@ def _build_upet(
     )
 
 
+def _download_hyff_source(
+    hyff_rev: str,
+    dest_dir: Path,
+    *,
+    log_handle=None,
+    heartbeat_cb: Callable[[], None] | None = None,
+) -> Path:
+    """Download and extract the HyFF source subdirectory locally.
+
+    Avoids uv's inability to infer archive format on extensionless GitHub
+    codeload URLs (`.../tar.gz/<sha>#subdirectory=AI4Science/hyff`).
+    """
+    url = f"https://codeload.github.com/Tencent-Hunyuan/Hyra-results/tar.gz/{hyff_rev}"
+    tarball = dest_dir / f"hyra-{hyff_rev}.tar.gz"
+    msg = f"[Colab] Fetching HyFF source archive: {url}\n"
+    print(msg, end="", flush=True)
+    if log_handle is not None:
+        log_handle.write(msg)
+        log_handle.flush()
+    urllib.request.urlretrieve(url, tarball)
+    if heartbeat_cb is not None:
+        heartbeat_cb()
+
+    extract_root = dest_dir / "extracted"
+    extract_root.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(tarball, "r:gz") as tf:
+        root_resolved = extract_root.resolve()
+        for member in tf.getmembers():
+            target = (root_resolved / member.name).resolve()
+            if not target.is_relative_to(root_resolved):
+                raise ValueError(f"Unsafe tar member: {member.name}")
+        tf.extractall(extract_root)
+
+    candidates = list(extract_root.glob("*/AI4Science/hyff"))
+    if not candidates or not candidates[0].is_dir():
+        raise FileNotFoundError(
+            f"AI4Science/hyff subdirectory not found in archive for rev {hyff_rev}"
+        )
+    return candidates[0]
+
+
 def ensure_hyff_weights(
     drive_root: Path,
     env_dir: Path,
@@ -717,6 +819,12 @@ def ensure_hyff_weights(
     weights = hyff_home / "checkpoints" / "mol-pro" / "weights.safetensors"
     if weights.is_file() and sha256_file(weights) == HYFF_WEIGHTS_SHA256:
         return hyff_home
+    hyff_bin = env_dir / "bin" / "hyff"
+    if not hyff_bin.is_file():
+        raise RuntimeError(
+            f"HyFF CLI not found at {hyff_bin}; the hyff environment is incomplete. "
+            "Rebuild it with REBUILD_ENVS=['hyff']."
+        )
     msg = "[Colab] Downloading HyFF-Mol-Pro v1.5 weights into Drive cache...\n"
     print(msg, end="", flush=True)
     if log_handle is not None:
@@ -725,11 +833,12 @@ def ensure_hyff_weights(
     dl_env = os.environ.copy()
     dl_env["HYFF_HOME"] = str(hyff_home)
     dl_env["PATH"] = f"{env_dir / 'bin'}:{dl_env.get('PATH', '')}"
-    hyff_bin = env_dir / "bin" / "hyff"
-    cmd = [str(hyff_bin), "download", "mol-pro"] if hyff_bin.exists() else [
-        str(env_dir / "bin" / "python"), "-m", "hyff", "download", "mol-pro"
-    ]
-    run_logged_command(cmd, env=dl_env, log_handle=log_handle, heartbeat_cb=heartbeat_cb)
+    run_logged_command(
+        [str(hyff_bin), "download", "mol-pro"],
+        env=dl_env,
+        log_handle=log_handle,
+        heartbeat_cb=heartbeat_cb,
+    )
     if not weights.is_file():
         raise FileNotFoundError(f"HyFF weights not found after download: {weights}")
     actual_sha = sha256_file(weights)
@@ -763,11 +872,6 @@ def _build_hyff(
         log_handle=log_handle,
         heartbeat_cb=heartbeat_cb,
     )
-    pkgs = [
-        *COMMON_SCI_PACKAGES,
-        f"hyff @ https://codeload.github.com/Tencent-Hunyuan/Hyra-results/tar.gz/{hyff_rev}#subdirectory=AI4Science/hyff",
-        "safetensors==0.6.2",
-    ]
     run_logged_command(
         [
             uv_bin,
@@ -781,11 +885,37 @@ def _build_hyff(
             "unsafe-best-match",
             "-c",
             str(constraint_file),
-            *pkgs,
+            *COMMON_SCI_PACKAGES,
         ],
         log_handle=log_handle,
         heartbeat_cb=heartbeat_cb,
     )
+    with tempfile.TemporaryDirectory(prefix="hyff_src_") as tmp_dir:
+        hyff_pkg_dir = _download_hyff_source(
+            hyff_rev,
+            Path(tmp_dir),
+            log_handle=log_handle,
+            heartbeat_cb=heartbeat_cb,
+        )
+        run_logged_command(
+            [
+                uv_bin,
+                "pip",
+                "install",
+                "--python",
+                str(spec.python_bin),
+                "--extra-index-url",
+                torch_index,
+                "--index-strategy",
+                "unsafe-best-match",
+                "-c",
+                str(constraint_file),
+                str(hyff_pkg_dir),
+                "safetensors==0.6.2",
+            ],
+            log_handle=log_handle,
+            heartbeat_cb=heartbeat_cb,
+        )
     run_logged_command(
         [str(spec.python_bin), "-c", "import hyff; print('HyFF import OK')"],
         log_handle=log_handle,
@@ -822,7 +952,7 @@ def ensure_environment(
         tauri_root=tauri_root,
     )
 
-    if not rebuild and spec.python_bin.exists():
+    if not rebuild and is_env_ready(spec):
         if env_key == "orbmol_gpu4pyscf":
             register_cutensor_ldconfig(spec.env_dir, log_handle=log_handle, heartbeat_cb=heartbeat_cb)
         elif env_key == "upet":
@@ -841,6 +971,16 @@ def ensure_environment(
                 heartbeat_cb=heartbeat_cb,
             )
         return spec
+    if not rebuild and spec.python_bin.exists():
+        warn_msg = (
+            f"[Colab] Detected incomplete local '{env_key}' environment at {spec.env_dir}; "
+            "cleaning up and rebuilding/restoring...\n"
+        )
+        print(warn_msg, end="", flush=True)
+        if log_handle is not None:
+            log_handle.write(warn_msg)
+            log_handle.flush()
+        _cleanup_env_targets(spec)
 
     ensure_system_deps(
         need_git_lfs=(env_key == "tauri"),
@@ -879,39 +1019,44 @@ def ensure_environment(
         log_handle.write(msg)
         log_handle.flush()
 
-    if env_key == "orbmol_gpu4pyscf":
-        _build_orbmol_gpu4pyscf(
-            spec,
-            drive_root,
-            install_tblite=install_tblite,
-            log_handle=log_handle,
-            heartbeat_cb=heartbeat_cb,
-        )
-    elif env_key == "tauri":
-        _build_tauri(
-            spec,
-            drive_root,
-            so3lr_ref=so3lr_ref,
-            log_handle=log_handle,
-            heartbeat_cb=heartbeat_cb,
-        )
-    elif env_key == "upet":
-        _build_upet(
-            spec,
-            drive_root,
-            upet_sizes=upet_sizes,
-            log_handle=log_handle,
-            heartbeat_cb=heartbeat_cb,
-        )
-    elif env_key == "hyff":
-        _build_hyff(
-            spec,
-            drive_root,
-            log_handle=log_handle,
-            heartbeat_cb=heartbeat_cb,
-        )
-    else:
-        raise ValueError(f"Unsupported environment key: {env_key!r}")
+    try:
+        if env_key == "orbmol_gpu4pyscf":
+            _build_orbmol_gpu4pyscf(
+                spec,
+                drive_root,
+                install_tblite=install_tblite,
+                log_handle=log_handle,
+                heartbeat_cb=heartbeat_cb,
+            )
+        elif env_key == "tauri":
+            _build_tauri(
+                spec,
+                drive_root,
+                so3lr_ref=so3lr_ref,
+                log_handle=log_handle,
+                heartbeat_cb=heartbeat_cb,
+            )
+        elif env_key == "upet":
+            _build_upet(
+                spec,
+                drive_root,
+                upet_sizes=upet_sizes,
+                log_handle=log_handle,
+                heartbeat_cb=heartbeat_cb,
+            )
+        elif env_key == "hyff":
+            _build_hyff(
+                spec,
+                drive_root,
+                log_handle=log_handle,
+                heartbeat_cb=heartbeat_cb,
+            )
+        else:
+            raise ValueError(f"Unsupported environment key: {env_key!r}")
+        _mark_env_ready(spec)
+    except Exception:
+        _cleanup_env_targets(spec)
+        raise
 
     saved = _archive_environment(spec, drive_root, log_handle=log_handle, heartbeat_cb=heartbeat_cb)
     done_msg = f"[Colab] Built and cached '{env_key}' at {saved}\n"
@@ -978,8 +1123,10 @@ def environment_status_rows(
     for key in ENV_KEYS:
         spec = get_env_spec(key, env_root=env_root, main_env_dir=main_env_dir, tauri_root=tauri_root)
         archive = env_archive_path(drive_root, key)
-        if spec.python_bin.exists():
+        if is_env_ready(spec):
             local_state = "ready"
+        elif spec.python_bin.exists():
+            local_state = "incomplete"
         else:
             local_state = "on-demand"
         if archive.is_file():
