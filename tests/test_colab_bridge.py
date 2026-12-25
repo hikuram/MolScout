@@ -592,5 +592,58 @@ class ColabBridgeTestCase(unittest.TestCase):
         self.assertTrue((pkg_dir / "pyproject.toml").is_file())
 
 
+
+    def test_idle_timeout_exits_with_code_42_and_resets_on_activity(self) -> None:
+        import colab_runner
+
+        # 1. Empty queue triggers IDLE_EXIT_CODE after timeout
+        code = colab_runner.watch_queue(
+            drive_root=self.sync_dir,
+            repo_dir=ROOT,
+            env_dir=self.tmp_path / "env",
+            env_root=self.tmp_path / "envs",
+            tauri_root=self.tmp_path / "so3lr",
+            work_root=self.tmp_path / "work",
+            poll_seconds=0.01,
+            run_once=False,
+            idle_timeout_seconds=0.05,
+        )
+        self.assertEqual(code, colab_runner.IDLE_EXIT_CODE)
+
+        # 2. Unclaimed staging/pending directory counts as activity (no false idle exit)
+        staging = self.sync_dir / "queue" / "pending" / ".staging_uploading_job"
+        staging.mkdir(parents=True)
+        self.assertTrue(colab_runner.has_unclaimed_pending_activity(self.sync_dir))
+        staging.rmdir()
+        self.assertFalse(colab_runner.has_unclaimed_pending_activity(self.sync_dir))
+
+        # 3. After processing a job, idle timer starts fresh and exits with 42
+        _, job = self.seed_job("idle-reset")
+        self.bridge.export_job_to_colab(job, self.sync_dir)
+        processed_bundles: list[str] = []
+
+        def fake_process(**kwargs):
+            b = kwargs["pending_bundle"]
+            processed_bundles.append(b.name)
+            (self.sync_dir / "queue" / ".claims").mkdir(parents=True, exist_ok=True)
+            (self.sync_dir / "queue" / ".claims" / b.name).touch()
+            return "done", 0
+
+        code2 = colab_runner.watch_queue(
+            drive_root=self.sync_dir,
+            repo_dir=ROOT,
+            env_dir=self.tmp_path / "env",
+            env_root=self.tmp_path / "envs",
+            tauri_root=self.tmp_path / "so3lr",
+            work_root=self.tmp_path / "work",
+            poll_seconds=0.01,
+            run_once=False,
+            idle_timeout_seconds=0.05,
+            process_fn=fake_process,
+        )
+        self.assertEqual(len(processed_bundles), 1)
+        self.assertEqual(code2, colab_runner.IDLE_EXIT_CODE)
+
+
 if __name__ == "__main__":
     unittest.main()

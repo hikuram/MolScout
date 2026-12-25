@@ -3442,9 +3442,10 @@ def render_job_submission(session: dict) -> None:
     if source_mode == t("Follow-up"):
         draft, inputs = show_snapshot(draft)
         if mode == "reactant_product":
-            reactant_file, product_file = inputs
+            reactant_file = inputs[0] if len(inputs) >= 1 else None
+            product_file = inputs[1] if len(inputs) >= 2 else None
         else:
-            input_file, = inputs
+            input_file = inputs[0] if inputs else None
     elif source_mode == t("Paste XYZ"):
         st.caption(t("Include the atom count and a comment line (which may be empty)."))
         if mode == "reactant_product":

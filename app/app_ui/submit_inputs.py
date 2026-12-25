@@ -120,15 +120,22 @@ def activate_followup(session):
     for name, key in keys.items():
         state[key] = draft["values"][name]
     if not cat:
-        state[f"{sid}_from_ts"] = draft["preset"] == "IRC from optimized TS"
+        state[f"{sid}_from_ts"] = (
+            draft["preset"] == "IRC from optimized TS" or bool(draft.get("irc_from_ts"))
+        )
         sync_submit_default_trackers(sid, draft["values"]["preset"])
 
 
 def show_snapshot(draft):
     st.caption(f"{draft['parent_job_id']} · {t(draft['preset'])}")
     for source in draft["sources"]:
-        st.code(f"{source['artifact']}  ·  " + (
-            f"#{source['frame']}" if "frame" in source else f"{source['frames']} frames"))
+        if "frame" in source:
+            detail = f"#{source['frame']}"
+        elif "frames" in source:
+            detail = f"{source['frames']} frames"
+        else:
+            detail = str(source.get("role") or "original input")
+        st.code(f"{source['artifact']}  ·  {detail}")
     if draft["pyscf_config"]:
         use_session = st.checkbox(t("Use the current session PySCF profile instead"),
                                   key=f"{draft['session_id']}_session_profile")

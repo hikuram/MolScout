@@ -5,10 +5,22 @@ from pathlib import Path
 
 import streamlit as st
 
-from app_core.additional_jobs import source_configuration, stage_additional_job
+from app_core.additional_jobs import stage_additional_job
 from app_ui.colab_ui import evaluation_models, independent_workers
 from app_core.config import WORKFLOW_LABELS
-from app_core.followup import CAT_PRESETS, PATH_PRESETS, artifact_choices, inherited_values, prepare_followup
+from app_core.followup import (
+    CAT_PRESETS,
+    PATH_PRESETS,
+    RELOAD_PRESET,
+    artifact_choices,
+    inherited_values,
+    order_artifacts_for_preset,
+    original_input_records,
+    prepare_followup,
+    prepare_reload_same_inputs,
+    reload_source_configuration,
+    xyz_artifact_choices,
+)
 from app_core.queue_manager import enqueue_job
 from app_core.session_manager import get_job
 from app_core.system_monitor import storage_admission_status
@@ -16,6 +28,8 @@ from app_core.worker_contract import read_json
 from app_ui import views
 from app_ui.i18n import t
 from app_ui.submit_inputs import memory_file, queue_button
+
+_AUTO_XYZ_TOKEN = "__auto__"
 
 
 def render_irc_summary(job):
@@ -66,27 +80,35 @@ def queue_followup(session, draft):
     files = [memory_file(*item) for item in draft["files"]]
     cross = {k: v[k] for k in views.CROSS_BACKEND_UI_DEFAULTS}
     cross["cross_worker"] = independent_workers()
-    common = dict(session=session, draft=draft, source_mode=t("Follow-up"),
-                  method=v["custom"] if v["method"] == "custom" else v["method"],
-                  tblite_method=v["tblite"], note=draft["name"], module_settings=v,
-                  cross_backend_settings=cross, population_settings=v,
-                  **{k: v[k] for k in ("charge", "mult", "temp", "orbmol_version", "tauri_size",
-                                      "upet_size", "alpb_solvent", "tauri_export_aux",
-                                      "tblite_accuracy", "result_name", "save_fig_on")})
+    common = dict(
+        session=session, draft=draft, source_mode=t("Follow-up"),
+        method=v["custom"] if v["method"] == "custom" else v["method"],
+        tblite_method=v["tblite"], note=draft["name"], module_settings=v,
+        cross_backend_settings=cross, population_settings=v,
+        **{k: v[k] for k in ("charge", "mult", "temp", "orbmol_version", "tauri_size",
+                             "upet_size", "alpb_solvent", "tauri_export_aux",
+                             "tblite_accuracy", "result_name", "save_fig_on")},
+    )
     if draft["cat"]:
-        return views.submit_concat(**common, uploaded_files=files, selected_existing=[],
-                                   do_opt=v["do_opt"], do_vib=v["do_vib"], do_refine=v["do_refine"])
+        return views.submit_concat(
+            **common, uploaded_files=files, selected_existing=[],
+            do_opt=v["do_opt"], do_vib=v["do_vib"], do_refine=v["do_refine"],
+        )
     mode = WORKFLOW_LABELS[v["preset"]]["input_mode"]
     pair = mode == "reactant_product"
     return views.submit_path(
-        **common, preset=v["preset"], mode=mode, from_ts=draft["preset"] == "IRC from optimized TS",
+        **common, preset=v["preset"], mode=mode,
+        from_ts=(draft["preset"] == "IRC from optimized TS" or bool(draft.get("irc_from_ts"))),
         do_path=v["workflow_step_initial_path"], do_ts=v["workflow_step_ts_opt"],
         do_irc=v["workflow_step_irc"], do_vib=v["workflow_step_vib"], do_refine=v["workflow_step_refine"],
         refine_input_on=v["refine_input_on"], pick_optpoints_on=v["pick_optpoints_on"],
-        reactant_file=files[0] if pair else None, product_file=files[1] if pair else None,
-        input_file=None if pair else files[0], result_file=None, sample_case=None,
+        reactant_file=files[0] if pair and len(files) >= 1 else None,
+        product_file=files[1] if pair and len(files) >= 2 else None,
+        input_file=files[0] if not pair and files else None,
+        result_file=None, sample_case=None,
         existing_input=None, existing_result=None, additional_methods=[],
-        extra_orbmol_version="v2", extra_tauri_size="l", extra_upet_size="s")
+        extra_orbmol_version="v2", extra_tauri_size="l", extra_upet_size="s",
+    )
 
 
 def _select_frame(key, label, choices, default, preferred, frame, allow_all=False):
@@ -147,62 +169,193 @@ def render_cross_submit(session):
     return True
 
 
+def _open_reload_in_submit(sid: str, job: dict, *, container: bool) -> None:
+    draft = prepare_reload_same_inputs(
+        job,
+        views.PATH_SUBMIT_DEFAULTS,
+        views.CONCAT_SUBMIT_DEFAULTS,
+        container=container,
+    )
+    st.session_state.pop(f"{sid}_cross_draft", None)
+    st.session_state["followup_prefill"] = draft
+    st.switch_page("app_pages/submit.py")
+
+
 def render_followup(session, job, *, preferred=(), frame=None):
-    if job.get("status") != "completed":
-        return
-    available = artifact_choices(job)
-    if not available:
-        return
     sid = session["session_id"]
-    choices = list(dict.fromkeys([p for p in preferred if p in available] + available))
-    prefix = f"follow_{sid}_{job['job_id']}_{choices[0]}_{frame}"
     container = independent_workers()
-    options = ["Geometry optimization", *PATH_PRESETS, "Single point", "CAT"]
-    trajectories = [a for a in choices if Path(a).suffix.lower() in {".traj", ".extxyz"}] if container else []
-    if trajectories:
-        options.append("Cross-backend evaluation")
+    available = artifact_choices(job)
+    reload_records = original_input_records(job)
+    has_reload = bool(reload_records)
+    is_completed = job.get("status") == "completed"
+    from_chemiscope = bool(preferred) or frame is not None
+
+    base_choices = order_artifacts_for_preset(available, preferred=preferred)
+    trajectories = (
+        [a for a in base_choices if Path(a).suffix.lower() in {".traj", ".extxyz"}]
+        if (container and is_completed)
+        else []
+    )
+
+    options: list[str] = []
+    if available:
+        options.extend(["Geometry optimization", *PATH_PRESETS, "Single point", "CAT"])
+        if trajectories:
+            options.append("Cross-backend evaluation")
+    if has_reload:
+        options.append(RELOAD_PRESET)
+
     with st.expander(t("Follow-up"), expanded=False):
-        st.caption(job["job_id"])
-        preset = st.selectbox(t("Next calculation"), options, format_func={v: t(v) for v in options}.get, key=prefix + "_preset")
-        key = prefix + "_" + preset
-        if preset == "Cross-backend evaluation":
+        header_cols = st.columns([2.4, 1.6], vertical_alignment="center")
+        with header_cols[0]:
+            status = str(job.get("status") or "-")
+            st.caption(f"{job['job_id']} · {status}")
+        with header_cols[1]:
+            if not from_chemiscope:
+                if has_reload:
+                    if st.button(
+                        t("Reload same inputs in Submit"),
+                        icon=":material/replay:",
+                        key=f"follow_quick_reload_{sid}_{job['job_id']}",
+                        width="stretch",
+                    ):
+                        try:
+                            _open_reload_in_submit(sid, job, container=container)
+                        except Exception as exc:
+                            st.error(str(exc))
+                else:
+                    if st.button(
+                        t("Open Submit"),
+                        icon=":material/upload_file:",
+                        key=f"follow_quick_submit_{sid}_{job['job_id']}",
+                        width="stretch",
+                    ):
+                        st.switch_page("app_pages/submit.py")
+
+        if not options:
+            st.caption(t("No reusable structures or original inputs were found for this job."))
+            return
+
+        if not is_completed and available:
+            st.caption(t("Job is not completed. Generated structures and original inputs can still be sent to Submit."))
+
+        effective_preferred: tuple[str, ...] = tuple(preferred)
+        if not from_chemiscope and available:
+            xyz_list = xyz_artifact_choices(available)
+            if xyz_list:
+                pref_key = f"follow_pref_xyz_{sid}_{job['job_id']}"
+                pref_options = [_AUTO_XYZ_TOKEN, *xyz_list]
+                if st.session_state.get(pref_key) not in pref_options:
+                    st.session_state[pref_key] = _AUTO_XYZ_TOKEN
+                chosen_pref = st.selectbox(
+                    t("Preferred .xyz (shared across follow-up)"),
+                    pref_options,
+                    format_func=lambda value: t("Auto (recommended)") if value == _AUTO_XYZ_TOKEN else value,
+                    key=pref_key,
+                    help=t(
+                        "Choose one .xyz structure to preselect across all Follow-up workflows. "
+                        "Auto prioritizes converged TS, IRC endpoints, and optimized structures."
+                    ),
+                )
+                if chosen_pref != _AUTO_XYZ_TOKEN:
+                    effective_preferred = (chosen_pref,)
+
+        preset_key = f"follow_{sid}_{job['job_id']}_{frame}_preset"
+        if st.session_state.get(preset_key) not in options:
+            st.session_state[preset_key] = options[0]
+        preset = st.selectbox(
+            t("Next calculation"),
+            options,
+            format_func={v: t(v) for v in options}.get,
+            key=preset_key,
+        )
+
+        choices = order_artifacts_for_preset(available, preset, preferred=effective_preferred) if available else []
+        anchor = choices[0] if choices else "reload"
+        key = f"follow_{sid}_{job['job_id']}_{anchor}_{frame}_{preset}"
+
+        if preset == RELOAD_PRESET:
+            config = reload_source_configuration(job)
+            st.caption(
+                f"{views.method_display(job)} · Q={job.get('charge', config.get('CHARGE', 0))} · "
+                f"M={job.get('mult', config.get('MULT', 1))} · {job.get('temperature', 298.15)} K"
+            )
+            for rec in reload_records:
+                st.code(f"{rec['artifact']}  ·  {rec['role']} ({rec['original_name']})")
+            st.caption(t("Reload the original input files and settings into Submit to edit or rerun immediately."))
+        elif preset == "Cross-backend evaluation":
             source = st.selectbox(t("Target trajectory"), trajectories, key=key + "_source")
             model = st.selectbox(t("Evaluation model"), evaluation_models(), key=key + "_model")
             st.caption(t("Fixed structures and electronic state. MLIP evaluations use vacuum."))
         else:
-            if not preferred and preset in ("TS optimization", "TS optimization + IRC", "IRC from optimized TS"):
-                choices.sort(key=lambda p: not p.endswith("_tsopt.xyz"))
             if preset == "CAT":
-                selected = st.multiselect(t("Select trajectories in order"), choices,
-                                          default=[choices[0]], key=key + "_paths")
+                selected = st.multiselect(
+                    t("Select trajectories in order"),
+                    choices,
+                    default=[choices[0]],
+                    key=key + "_paths",
+                )
                 selections = [(a, "All frames", 0) for a in selected]
             elif preset == "Path search":
                 cols = st.columns(2)
                 selections = []
                 for i, label in enumerate(("Reactant", "Product")):
                     with cols[i]:
-                        selections.append(_select_frame(key + str(i), t(label), choices,
-                                                         min(i, len(choices)-1), choices[0], frame if not i else None))
+                        selections.append(
+                            _select_frame(
+                                key + str(i),
+                                t(label),
+                                choices,
+                                min(i, len(choices) - 1),
+                                choices[0],
+                                frame if not i else None,
+                            )
+                        )
             else:
-                selections = [_select_frame(key, t("Source structure"), choices, 0, choices[0],
-                                            frame, allow_all=preset == "Single point")]
+                selections = [
+                    _select_frame(
+                        key,
+                        t("Source structure"),
+                        choices,
+                        0,
+                        choices[0],
+                        frame,
+                        allow_all=preset == "Single point",
+                    )
+                ]
             defaults = views.CONCAT_SUBMIT_DEFAULTS if preset in CAT_PRESETS else views.PATH_SUBMIT_DEFAULTS
-            config = source_configuration(job)
+            config = reload_source_configuration(job)
             values = inherited_values(job, config, preset, defaults, container=container)
-            st.caption(f"{views.method_display(job)} · Q={values['charge']} · M={values['mult']} · "
-                       f"{values['temp']} K · Cross: {values['cross_model']}")
+            st.caption(
+                f"{views.method_display(job)} · Q={values['charge']} · M={values['mult']} · "
+                f"{values['temp']} K · Cross: {values['cross_model']}"
+            )
             if preset == "IRC from optimized TS":
                 st.warning(t("Use only a verified TS at the selected level. TS optimization is skipped."))
             if preset == "Path search":
                 st.caption(f"{values['init_path_method']} · Standard")
             st.caption(t("Open Submit to change inherited settings before queuing."))
+
         cols = st.columns(2)
         edit = cols[0].button(t("Open in Submit"), key=key + "_edit", type="primary")
         now = queue_button(cols[1].button, t("Queue now"), key + "_now")
         if not (edit or now):
             return
         try:
-            if preset == "Cross-backend evaluation":
+            if preset == RELOAD_PRESET:
+                draft = prepare_reload_same_inputs(
+                    job,
+                    views.PATH_SUBMIT_DEFAULTS,
+                    views.CONCAT_SUBMIT_DEFAULTS,
+                    container=container,
+                )
+                if now:
+                    if queue_followup(session, draft):
+                        st.page_link("app_pages/queue.py", label="Queue")
+                    return
+                st.session_state.pop(f"{sid}_cross_draft", None)
+                st.session_state["followup_prefill"] = draft
+            elif preset == "Cross-backend evaluation":
                 if now:
                     _queue_cross(job, source, model, model == "hyff-mol-pro", True)
                     return

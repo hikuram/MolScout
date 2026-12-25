@@ -32,6 +32,7 @@ from colab_env_manager import (
 )
 
 SUPPORTED_WORKERS = set(WORKER_TO_ENV)
+IDLE_EXIT_CODE = 42
 
 
 def now_iso() -> str:
@@ -424,6 +425,28 @@ def find_ready_pending(drive_root: Path) -> list[Path]:
     return ready
 
 
+def has_unclaimed_pending_activity(drive_root: Path) -> bool:
+    """Return True if queue/pending contains any unclaimed or staging bundle.
+
+    Prevents the idle timer from firing while Google Drive is still uploading
+    an input bundle or marker file.
+    """
+    pending_root = drive_root / "queue" / "pending"
+    if not pending_root.is_dir():
+        return False
+    claims = drive_root / "queue" / ".claims"
+    for entry in pending_root.iterdir():
+        if not entry.is_dir():
+            continue
+        if entry.name.startswith(".staging_"):
+            return True
+        if entry.name.startswith("."):
+            continue
+        if not (claims / entry.name).exists():
+            return True
+    return False
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--drive-root", type=Path, required=True)
@@ -456,6 +479,15 @@ def main() -> int:
     )
     parser.add_argument("--work-root", type=Path, default=Path("/content/molscout_work"))
     parser.add_argument("--poll-seconds", type=float, default=15.0)
+    parser.add_argument(
+        "--idle-timeout-minutes",
+        type=float,
+        default=0.0,
+        help=(
+            "Exit with code 42 after this many consecutive idle minutes with no "
+            "pending or syncing jobs (0 = disabled)."
+        ),
+    )
     parser.add_argument("--run-once", action="store_true", help="Drain current pending queue and exit")
     args = parser.parse_args()
     sys.path.insert(0, str(args.repo_dir.resolve() / "app"))
@@ -468,41 +500,115 @@ def main() -> int:
     if args.env_dir is not None and args.env_root == DEFAULT_ENV_ROOT:
         env_root = args.env_dir.parent
     rebuild_set = {name.strip() for name in args.rebuild_envs if name.strip()}
+    idle_limit_sec = max(0.0, float(args.idle_timeout_minutes)) * 60.0
 
     print(
         f"[Colab] Watching {args.drive_root / 'queue' / 'pending'} "
         f"(workers={sorted(SUPPORTED_WORKERS)}, auto_setup={not args.no_auto_setup}, "
-        f"run_once={args.run_once}, poll={args.poll_seconds}s)",
+        f"run_once={args.run_once}, poll={args.poll_seconds}s, "
+        f"idle_timeout={args.idle_timeout_minutes:g}m)",
         flush=True,
     )
+    return watch_queue(
+        drive_root=args.drive_root,
+        repo_dir=args.repo_dir,
+        env_dir=args.env_dir,
+        env_root=env_root,
+        tauri_root=args.tauri_root,
+        work_root=args.work_root,
+        poll_seconds=args.poll_seconds,
+        run_once=args.run_once,
+        idle_timeout_seconds=idle_limit_sec,
+        auto_setup=not args.no_auto_setup,
+        install_tblite=not args.no_tblite,
+        so3lr_ref=args.so3lr_ref,
+        rebuild_envs=rebuild_set,
+    )
+
+
+def watch_queue(
+    *,
+    drive_root: Path,
+    repo_dir: Path,
+    env_dir: Path | None,
+    env_root: Path,
+    tauri_root: Path,
+    work_root: Path,
+    poll_seconds: float = 15.0,
+    run_once: bool = False,
+    idle_timeout_seconds: float = 0.0,
+    auto_setup: bool = True,
+    install_tblite: bool = True,
+    so3lr_ref: str = DEFAULT_SO3LR_REF,
+    rebuild_envs: set[str] | None = None,
+    process_fn=None,
+) -> int:
+    runner_fn = process_fn or process_one_bundle
     processed = 0
     failures = 0
+    idle_since: float | None = None
+    last_idle_log = 0.0
+
     while True:
-        ready = find_ready_pending(args.drive_root)
+        ready = find_ready_pending(drive_root)
+        activity = bool(ready)
         if ready:
             for bundle in ready:
                 try:
-                    state, _ = process_one_bundle(
+                    state, _ = runner_fn(
                         pending_bundle=bundle,
-                        drive_root=args.drive_root,
-                        repo_dir=args.repo_dir,
-                        env_dir=args.env_dir,
+                        drive_root=drive_root,
+                        repo_dir=repo_dir,
+                        env_dir=env_dir,
                         env_root=env_root,
-                        tauri_root=args.tauri_root,
-                        work_root=args.work_root,
-                        auto_setup=not args.no_auto_setup,
-                        install_tblite=not args.no_tblite,
-                        so3lr_ref=args.so3lr_ref,
-                        rebuild_envs=rebuild_set,
+                        tauri_root=tauri_root,
+                        work_root=work_root,
+                        auto_setup=auto_setup,
+                        install_tblite=install_tblite,
+                        so3lr_ref=so3lr_ref,
+                        rebuild_envs=rebuild_envs,
                     )
                     processed += int(state in {"failed", "done"})
                     failures += int(state == "failed")
                 except Exception as exc:
                     failures += 1
                     print(f"[Colab] {bundle.name}: {type(exc).__name__}: {exc}", flush=True)
-        if args.run_once:
+        if run_once:
             break
-        time.sleep(args.poll_seconds)
+
+        if activity or has_unclaimed_pending_activity(drive_root):
+            idle_since = None
+            last_idle_log = 0.0
+        elif idle_timeout_seconds > 0.0:
+            now = time.monotonic()
+            if idle_since is None:
+                idle_since = now
+                last_idle_log = now
+                print(
+                    f"[Colab] Queue is idle. Auto-stop timer started "
+                    f"({idle_timeout_seconds / 60.0:g} min).",
+                    flush=True,
+                )
+            else:
+                elapsed = now - idle_since
+                if elapsed >= idle_timeout_seconds:
+                    print(
+                        f"[Colab] Idle timeout reached ({elapsed / 60.0:.1f} min with no pending jobs). "
+                        f"Processed {processed}, failed {failures}. Exiting with code {IDLE_EXIT_CODE}.",
+                        flush=True,
+                    )
+                    return IDLE_EXIT_CODE
+                if (now - last_idle_log) >= 60.0:
+                    remaining = max(0.0, (idle_timeout_seconds - elapsed) / 60.0)
+                    print(
+                        f"[Colab] Idle {elapsed / 60.0:.1f}/{idle_timeout_seconds / 60.0:g} min "
+                        f"(auto-stop in {remaining:.1f} min)...",
+                        flush=True,
+                    )
+                    last_idle_log = now
+
+        time.sleep(poll_seconds)
+
     print(f"[Colab] Processed {processed}, failed {failures}.", flush=True)
     return int(bool(failures))
 

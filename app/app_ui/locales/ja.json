@@ -445,5 +445,14 @@
   "Steps: I = Path, T = TS Opt, R = IRC, V = Vib, E = Refine, - = Off.": "Steps　I＝初期経路、T＝TS最適化、R＝IRC、V＝振動解析、E＝エネルギー精密化、-＝無効",
   "Path / TS": "経路 / TS",
   "CAT / Batch": "CAT / 一括処理",
-  "Preview steps": "工程を確認"
+  "Preview steps": "工程を確認",
+  "Reload same inputs": "同じ入力を再装填",
+  "Reload same inputs in Submit": "同じ入力でSubmitへ",
+  "Open Submit": "Submitを開く",
+  "Preferred .xyz (shared across follow-up)": "優先選択するXYZ（Follow-up共通）",
+  "Auto (recommended)": "自動（推奨順）",
+  "Choose one .xyz structure to preselect across all Follow-up workflows. Auto prioritizes converged TS, IRC endpoints, and optimized structures.": "Follow-up内の全メニューで優先選択する .xyz を指定します。自動では収束TS・IRC端点・最適化構造を優先します。",
+  "Reload the original input files and settings into Submit to edit or rerun immediately.": "元ジョブの入力ファイルと設定をそのままSubmitへ装填します。条件を変更して再投入できます。",
+  "No reusable structures or original inputs were found for this job.": "このジョブには再利用できる構造または元の入力ファイルが見つかりません。",
+  "Job is not completed. Generated structures and original inputs can still be sent to Submit.": "完了していないジョブです。生成済み構造または元の入力ファイルをSubmitへ送れます。"
 }
