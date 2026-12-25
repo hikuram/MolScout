@@ -240,7 +240,7 @@ def render_session_sidebar(
 
         labels = {
             str(item["session_id"]): (
-                f"{item['session_id']} | {item.get('owner_label', 'anonymous')} | "
+                f"{item['session_id']} | "
                 f"jobs {len(item.get('job_order', []))}"
             )
             for item in sessions
