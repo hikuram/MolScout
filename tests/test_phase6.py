@@ -6,7 +6,7 @@ from threading import RLock
 
 import numpy as np
 import pytest
-from ase import Atoms
+from ase import Atoms, __version__ as ase_version
 from ase.calculators.calculator import Calculator
 from ase.io import read, write
 
@@ -104,6 +104,7 @@ def test_hyff_fixed_geometry(engine, tmp_path):
     write(path, frames)
     original = path.read_bytes()
     evaluate(path, tmp_path, METHOD, forces=True)
+    assert (tmp_path / "molscout.log").read_text().count(f"ASE version: {ase_version}") == 1
     assert original == path.read_bytes()
     results = read(tmp_path / 'evaluated.traj', ':')
     assert len(results) == 2

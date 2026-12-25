@@ -66,8 +66,11 @@ def evaluate(source, out, method, *, forces=False, auxiliary=False, thermal_reco
     """Re-evaluate fixed frames, never trust the source calculator cache as a new result."""
     from ase_calculators import make_calculator
     from tauri_aux import make_tauri_calculator, ATOMIC_OBSERVABLES, ENERGY_TERMS, apply_electronic_state
+    from utils import log_ase_version
+
     out = Path(out).resolve()
     out.mkdir(parents=True, exist_ok=True)
+    log_ase_version(out)
     frames = read(str(source), index=':')
     if not frames:
         raise ValueError('No structures in evaluation source')

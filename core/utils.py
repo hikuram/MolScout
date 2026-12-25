@@ -1,22 +1,28 @@
-from ase import Atoms
+from ase import Atoms, __version__ as ase_version
 from ase.io import read as read_ase
 from datetime import datetime
+from pathlib import Path
 import default_config as g
 
-def log(tag: str, msg: str):
+def log(tag: str, msg: str, *, directory="."):
     """
     Helper function to standardize terminal output format and automatically 
-    append it to molscout.log in the current working directory.
+    append it to molscout.log in the selected directory (default: current).
     """
     print(f"[{tag:<6}] {msg}")
     
-    log_file = "molscout.log"
+    log_file = Path(directory) / "molscout.log"
     try:
         with open(log_file, "a", encoding="utf-8") as f:
             ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             f.write(f"{ts} [{tag:<6}] {msg}\n")
     except Exception as e:
         pass
+
+
+def log_ase_version(directory="."):
+    log("System", f"ASE version: {ase_version}", directory=directory)
+
 
 def read(filename, index=None):
     """

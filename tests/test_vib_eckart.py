@@ -11,17 +11,25 @@ import os
 import sys
 import tempfile
 import unittest
-from contextlib import contextmanager
+from contextlib import chdir, contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
 import scipy.constants as const
+from ase import Atoms, units
+from ase.calculators.calculator import Calculator, all_changes
+from ase.constraints import FixAtoms
+from ase.thermochemistry import (
+    HarmonicThermo, IdealGasThermo, MSRRHOThermo, QuasiHarmonicThermo,
+)
+from ase.vibrations import Vibrations
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "core"))
 
 import vib_eckart as ve
+from run_metrics import stage
 
 _SQRT_EIG_TO_EV = float(const.hbar * 1.0e10 / np.sqrt(const.e * const.u))
 _INVCM_EV = float(const.h * const.c * 100.0 / const.e)
@@ -230,129 +238,98 @@ class VibEckartTestCase(unittest.TestCase):
             any(tag == "Warn" and "Large residual internal gradient" in msg for tag, msg in messages)
         )
 
-    def test_vib_img_end_to_end_with_eckart_passes_hcn_ts_thermo(self) -> None:
-        H = _build_synthetic_hessian(
-            self.hcn_ts_pos,
-            self.hcn_masses,
-            internal_freqs_cm1=[(1284.6, True), (2074.5, False), (2656.8, False)],
-            tr_freqs_cm1=[
-                (47.7, True),
-                (25.8, True),
-                (0.1, True),
-                (0.1, False),
-                (0.3, False),
-                (24.8, False),
-            ],
+    def _run_ase_thermo(self, frequencies, *, is_ts):
+        """Exercise real ASE finite differences, Eckart projection and vib_img."""
+        atoms = Atoms("CNH", positions=self.hcn_ts_pos, masses=self.hcn_masses)
+        hessian = _build_synthetic_hessian(
+            atoms.positions, atoms.get_masses(),
+            internal_freqs_cm1=[(abs(f), f < 0) for f in frequencies],
+            tr_freqs_cm1=[(47.7, True), (25.8, True), (0.1, True),
+                          (0.1, False), (0.3, False), (24.8, False)],
             geometry="nonlinear",
         )
-        with tempfile.TemporaryDirectory() as tmp:
-            cwd = Path.cwd()
-            try:
-                os.chdir(tmp)
-                messages: list[tuple[str, str]] = []
-                thermo_received: list[list[float]] = []
+        energy = -2540.4688
+        origin = atoms.positions.copy()
+        forces = self.hcn_ts_forces
 
-                class MockAtoms:
-                    def __init__(self):
-                        self.calc = None
-                        self.info = {}
-                        self.pbc = np.array([False, False, False])
-                        self.constraints = []
+        class QuadraticCalculator(Calculator):
+            implemented_properties = ["energy", "forces"]
 
-                    def __len__(self):
-                        return 3
-
-                    def get_positions(self):
-                        return self.hcn_ts_pos
-
-                    def get_masses(self):
-                        return self.hcn_masses
-
-                    def get_potential_energy(self):
-                        return -2540.4688
-
-                    def get_forces(self):
-                        return self.hcn_ts_forces
-
-                atoms = MockAtoms()
-                atoms.hcn_ts_pos = self.hcn_ts_pos
-                atoms.hcn_ts_masses = self.hcn_masses
-                atoms.hcn_masses = self.hcn_masses
-                atoms.hcn_ts_forces = self.hcn_ts_forces
-
-                class MockVibrations:
-                    def __init__(self, img, name):
-                        self.img = img
-
-                    def run(self):
-                        pass
-
-                    def get_vibrations(self):
-                        return SimpleNamespace(get_hessian_2d=lambda: H)
-
-                    def clean(self):
-                        pass
-
-                class MockIdealGasThermo:
-                    def __init__(self, vib_energies, potentialenergy, **kwargs):
-                        thermo_received.append(list(vib_energies))
-                        self.e = potentialenergy
-
-                    def get_enthalpy(self, temperature, verbose=False):
-                        return self.e + 0.30
-
-                    def get_entropy(self, temperature, pressure, verbose=False):
-                        return 0.002
-
-                @contextmanager
-                def noop_stage(name):
-                    yield
-
-                ns = {
-                    "os": os,
-                    "np": np,
-                    "g": SimpleNamespace(
-                        CHARGE=0,
-                        MULT=1,
-                        CALC_TYPE="orbmol",
-                        CURRENT_DIR=tmp,
-                        SUGGESTIONS=[],
-                        EV_TO_KCAL_MOL=23.0605,
-                        THERMO_TEMPERATURE=298.15,
-                        THERMO_ATOMOSPHERE=101325.0,
-                        OPT_FMAX=0.01,
-                        TSOPT_FMAX=0.0004,
-                        FIXED_ATOMS=[],
-                    ),
-                    "units": SimpleNamespace(invcm=_INVCM_EV),
-                    "stage": noop_stage,
-                    "log": lambda tag, msg: messages.append((tag, msg)),
-                    "read": lambda name: atoms,
-                    "make_calculator": lambda *a: None,
-                    "Vibrations": MockVibrations,
-                    "get_symmetry_info": lambda img, tol=1e-3: ("nonlinear", 1, False),
-                    "IdealGasThermo": MockIdealGasThermo,
-                    "calc_qRRHO_entropy_correction": lambda *a, **kw: 0.0,
-                    "calc_floor_entropy_correction": lambda *a, **kw: 0.0,
-                    "generate_vibration_xyz": lambda *a, output: Path(output).touch(),
+            def calculate(self, atoms=None, properties=None, system_changes=all_changes):
+                super().calculate(atoms, properties, system_changes)
+                dx = (atoms.positions - origin).ravel()
+                self.results = {
+                    "energy": energy - forces.ravel() @ dx + 0.5 * dx @ hessian @ dx,
+                    "forces": forces - (hessian @ dx).reshape(-1, 3),
                 }
-                _load_molscout_functions(ns, {"classify_vibration_modes", "vib_img"})
-                vib_vals, e_ll, g_corr = ns["vib_img"]("optpoints_1.xyz", is_ts=True)
 
-                # Must SUCCEED now instead of returning [None]*6!
-                self.assertTrue(all(v is not None for v in vib_vals))
-                self.assertIsNotNone(g_corr)
-                self.assertEqual(len(thermo_received), 1)
-                self.assertEqual(len(thermo_received[0]), 2)
-                freqs_used = sorted(e / _INVCM_EV for e in thermo_received[0])
-                self.assertAlmostEqual(freqs_used[0], 2074.5, places=3)
-                self.assertAlmostEqual(freqs_used[1], 2656.8, places=3)
+        received = []
 
-                summary_txt = Path("optpoints_1_vibsummary.txt").read_text(encoding="utf-8")
-                self.assertIn("Eckart-projected internal modes", summary_txt)
-                self.assertIn("47.7i cm^-1", summary_txt)
-            finally:
-                os.chdir(cwd)
+        def record_thermo(**kwargs):
+            thermo = IdealGasThermo(**kwargs)
+            received.append(thermo.vib_energies)
+            return thermo
+
+        with tempfile.TemporaryDirectory() as tmp, chdir(tmp):
+            config = SimpleNamespace(
+                CHARGE=0, MULT=1, CALC_TYPE="orbmol", CURRENT_DIR=tmp, SUGGESTIONS=[],
+                EV_TO_KCAL_MOL=23.0605, THERMO_TEMPERATURE=298.15, THERMO_ATOMOSPHERE=101325.0,
+            )
+            ns = dict(
+                os=os, np=np, g=config, units=units, stage=stage, FixAtoms=FixAtoms,
+                log=lambda *args: None, read=lambda name: atoms,
+                make_calculator=lambda *args: QuadraticCalculator(),
+                Vibrations=Vibrations, IdealGasThermo=record_thermo,
+                get_symmetry_info=lambda img, tol: ("nonlinear", 1, False),
+                generate_vibration_xyz=lambda *args, output: Path(output).touch(),
+            )
+            _load_molscout_functions(ns, {
+                "classify_vibration_modes", "vib_img",
+                "calc_qRRHO_entropy_correction", "calc_floor_entropy_correction",
+            })
+            values, e_ll, correction = ns["vib_img"]("optpoints_1.xyz", is_ts=is_ts)
+            summary = Path("optpoints_1_vibsummary.txt").read_text(encoding="utf-8")
+            self.assertIn("Eckart-projected internal modes", summary)
+            self.assertIn("47.7i cm^-1", summary)
+
+        self.assertEqual(len(received), 1)
+        modes = received[0]
+        self.assertEqual(len(modes), 3 * len(atoms) - (7 if is_ts else 6))
+        np.testing.assert_allclose(modes / _INVCM_EV, [f for f in frequencies if f > 0],
+                                   rtol=0, atol=1e-5)
+        zpe, e0, enthalpy, g_main, g_std, g_floor = values
+        self.assertAlmostEqual(e_ll, energy * config.EV_TO_KCAL_MOL)
+        self.assertAlmostEqual(e0 - e_ll, zpe)
+        self.assertAlmostEqual(correction, g_main - e_ll)
+        return atoms, modes, np.array([zpe, enthalpy - e_ll, correction, g_std - e_ll, g_floor - e_ll])
+
+    def test_vib_img_end_to_end_with_eckart_passes_hcn_ts_thermo(self) -> None:
+        # Two real modes (3N-7) after removing the reaction coordinate.
+        _, _, values = self._run_ase_thermo([-1284.6, 2074.5, 2656.8], is_ts=True)
+        # ASE 3.28 reference in kcal/mol at 298.15 K, 101325 Pa, sigma=1.
+        np.testing.assert_allclose(values, [6.76371888, 9.13393988, -6.40831682,
+                                           -6.40831732, -6.40831732], rtol=0, atol=1e-6)
+
+    def test_low_frequency_entropy_corrections_against_ase(self) -> None:
+        # Artificial soft modes make an accidental switch to ASE's default tau=35 visible.
+        cases = [
+            (True, [-1284.6, 20, 65], [0.12151335, 3.56021081, -14.29197848, -15.24155424, -14.04153541]),
+            (False, [20, 65, 800], [1.26516839, 4.75306453, -13.16097438, -14.11050805, -12.91048921]),
+        ]
+        for is_ts, freqs, expected in cases:
+            with self.subTest(is_ts=is_ts):
+                atoms, modes, values = self._run_ase_thermo(freqs, is_ts=is_ts)
+                # Fixed answers catch a change shared by both MolScout and the ASE reference.
+                np.testing.assert_allclose(values, expected, rtol=0, atol=1e-6)
+                _, _, g_main, g_std, g_floor = values
+                temperature = 298.15
+                harmonic = HarmonicThermo(modes).get_entropy(temperature, verbose=False)
+                qrrho = MSRRHOThermo(modes, atoms, tau=100.0, nu_scal=1.0, treat_int_energy=False)
+                floor = QuasiHarmonicThermo(modes, raise_to=100.0 * units.invcm)
+                for model, result in [(qrrho, g_main), (floor, g_floor)]:
+                    # Only the vibrational entropy changes. Keep the original H and ZPE.
+                    ds = model.get_entropy(temperature, verbose=False) - harmonic
+                    self.assertAlmostEqual(result - g_std, -temperature * ds * 23.0605, places=8)
 
     def test_backwards_compatibility_with_single_ts_workflow_fake_vibrations(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

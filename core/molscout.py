@@ -30,7 +30,7 @@ from sella_ext_AdaptiveIRC import AdaptiveIRC
 from ase_calculators import make_calculator, get_pyscf_profile, get_solvation_info, load_pyscf_config
 from traj_utils import extract_peaks_from_traj, traj_to_xyz, write_energies, \
     split_traj_to_xyz, generate_path_concat, normalize_single_input_to_traj
-from utils import log, read
+from utils import log, log_ase_version, read
 from irc_summary import write_summary
 from run_metrics import measure, stage
 from config_manager import apply_config, load_config, config_to_dict, save_config
@@ -2116,6 +2116,7 @@ def main():
         g.I_TRAJ = input_name
         
     os.chdir(args.directory)
+    log_ase_version()
     cli_overrides = {
         "CURRENT_DIR": args.directory,
         "CHARGE": args.charge,
