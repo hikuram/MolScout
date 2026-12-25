@@ -1509,6 +1509,7 @@ def vib_img(xyz_name, is_ts=None):
     from vib_eckart import (
         analyze_ase_vibrations,
         can_analyze_ase_vibrations,
+        infer_linear_symmetry_number,
         log_eckart_diagnostics,
         write_vib_summary,
     )
@@ -1517,35 +1518,44 @@ def vib_img(xyz_name, is_ts=None):
     img_name = os.path.splitext(xyz_name)[0]
     img.info["charge"] = g.CHARGE
     img.info["spin"] = g.MULT
-    img.calc = make_calculator(g.CALC_TYPE, img, img_name)
-    electronic_energy = img.get_potential_energy()
-    eq_forces = None
-    if callable(getattr(img, "get_forces", None)):
-        try:
-            eq_forces = np.asarray(img.get_forces(), dtype=float)
-        except Exception as exc:
-            log("Warn", f"{img_name}: Could not read equilibrium forces for diagnostics: {exc}")
     fixed = set(getattr(g, "FIXED_ATOMS", []) or [])
     for constraint in getattr(img, "constraints", []):
         if isinstance(constraint, FixAtoms):
             fixed.update(constraint.get_indices())
-    if fixed:
-        mobile = [i for i in range(len(img)) if i not in fixed]
-        if not mobile:
-            log("Warn", f"{img_name}: All atoms are fixed. Skipping vibrations and thermochemistry.")
-            img.calc = None
-            return [None] * 6, g.EV_TO_KCAL_MOL * electronic_energy, None
-        vib = Vibrations(img, indices=mobile, name=f"{img_name}_vib_temp")
-        log("Vib", f"{img_name}: Partial Hessian for {len(mobile)} of {len(img)} atoms.")
-    else:
-        vib = Vibrations(img, name=f"{img_name}_vib_temp")
+
+    img.calc = make_calculator(g.CALC_TYPE, img, img_name)
+    vib = None
     try:
+        electronic_energy = img.get_potential_energy()
+        if fixed:
+            mobile = [i for i in range(len(img)) if i not in fixed]
+            if not mobile:
+                log("Warn", f"{img_name}: All atoms are fixed. Skipping vibrations and thermochemistry.")
+                return [None] * 6, g.EV_TO_KCAL_MOL * electronic_energy, None
+            vib = Vibrations(img, indices=mobile, name=f"{img_name}_vib_temp")
+            log("Vib", f"{img_name}: Partial Hessian for {len(mobile)} of {len(img)} atoms.")
+        else:
+            vib = Vibrations(img, name=f"{img_name}_vib_temp")
+
+        eq_forces = None
+        if callable(getattr(img, "get_forces", None)):
+            try:
+                eq_forces = np.asarray(img.get_forces(), dtype=float)
+            except Exception as exc:
+                log("Warn", f"{img_name}: Could not read equilibrium forces for diagnostics: {exc}")
+
         vib.run()
         eckart_analysis = None
         geom_type = None
         sym_num = None
         if can_analyze_ase_vibrations(img, vib):
-            geom_type, sym_num, _ = get_symmetry_info(img, tol=1e-3)
+            is_constrained_or_pbc = bool(
+                fixed
+                or getattr(img, "constraints", None)
+                or (getattr(img, "pbc", None) is not None and np.any(img.pbc))
+            )
+            if not is_constrained_or_pbc:
+                geom_type, sym_num, _ = get_symmetry_info(img, tol=1e-3)
             eckart_analysis = analyze_ase_vibrations(
                 img,
                 vib,
@@ -1553,7 +1563,28 @@ def vib_img(xyz_name, is_ts=None):
                 fixed_atoms=sorted(fixed),
                 forces=eq_forces,
             )
-            geom_type = eckart_analysis.geometry
+            if eckart_analysis.projected and eckart_analysis.geometry != geom_type:
+                prev_geom = geom_type
+                geom_type = eckart_analysis.geometry
+                if geom_type == "linear" and callable(getattr(img, "get_atomic_numbers", None)):
+                    sym_num = infer_linear_symmetry_number(
+                        img.get_positions(),
+                        img.get_atomic_numbers(),
+                        img.get_masses(),
+                    )
+                    log(
+                        "Thermo",
+                        f"{img_name}: Adjusted geometry '{prev_geom}' -> 'linear' "
+                        f"(recomputed linear symmetrynumber={sym_num}).",
+                    )
+                else:
+                    log(
+                        "Warn",
+                        f"{img_name}: Adjusted geometry '{prev_geom}' -> '{geom_type}'; "
+                        f"verify symmetrynumber={sym_num}.",
+                    )
+            else:
+                geom_type = eckart_analysis.geometry
             write_vib_summary(img_name + '_vibsummary.txt', eckart_analysis)
             log("I/O", f"Wrote {img_name}_vibsummary.txt")
             log_eckart_diagnostics(
@@ -1572,8 +1603,8 @@ def vib_img(xyz_name, is_ts=None):
             log("I/O", f"Wrote {img_name}_vibsummary.txt")
             vib.get_frequencies()
             mode_source = vib
-            n_anim = 3
             raw_vib_energies = list(vib.get_energies()) # Units: eV
+            n_anim = min(3, len(raw_vib_energies))
 
         for mode in range(0, n_anim):
             vib_filename = f"{img_name}_vib_{mode}.xyz"
@@ -1698,7 +1729,8 @@ def vib_img(xyz_name, is_ts=None):
         )
     finally:
         try:
-            vib.clean()
+            if vib is not None:
+                vib.clean()
         finally:
             img.calc = None
 
