@@ -645,5 +645,79 @@ class ColabBridgeTestCase(unittest.TestCase):
         self.assertEqual(code2, colab_runner.IDLE_EXIT_CODE)
 
 
+
+    def test_preflight_deferred_pyscf_profile_passes_and_rejects(self) -> None:
+        import colab_runner
+
+        mock_repo = self.tmp_path / "mock_preflight_repo"
+        (mock_repo / "app" / "app_core").mkdir(parents=True)
+        (mock_repo / "core").mkdir(parents=True)
+        (mock_repo / "app" / "app_core" / "__init__.py").write_text("", encoding="utf-8")
+        (mock_repo / "app" / "app_core" / "worker_contract.py").write_text(
+            "import json\nfrom pathlib import Path\n"
+            "def read_json(p): return json.loads(Path(p).read_text(encoding='utf-8'))\n"
+            "def atomic_json(p, d): Path(p).write_text(json.dumps(d), encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+        (mock_repo / "core" / "input_validation.py").write_text(
+            "def validate_pyscf_config_for_save(settings, profiles=()):\n"
+            "    issues = []\n"
+            "    for prof in profiles:\n"
+            "        if settings.get(prof, {}).get('xc') == 'INVALID':\n"
+            "            issues.append(('error', f'invalid xc in {prof}'))\n"
+            "        else:\n"
+            "            issues.append(('warning', f'checked {prof}'))\n"
+            "    return issues\n"
+            "def split_issues(issues):\n"
+            "    return [m for k, m in issues if k == 'error'], [m for k, m in issues if k != 'error']\n",
+            encoding="utf-8",
+        )
+
+        fake_env = self.tmp_path / "fake_main_env"
+        (fake_env / "bin").mkdir(parents=True)
+        (fake_env / "bin" / "python").symlink_to(sys.executable)
+
+        work_dir = self.tmp_path / "preflight_work"
+        running_dir = self.tmp_path / "preflight_running"
+        work_dir.mkdir()
+        running_dir.mkdir()
+        stdout_log = work_dir / "stdout.log"
+        req = {"request_id": "c" * 32, "arguments": {}}
+
+        # 1. Valid profile passes
+        (work_dir / "pyscf_config.json").write_text(
+            json.dumps({"pyscf_high": {"xc": "wb97x-d4/vdzp"}}), encoding="utf-8"
+        )
+        rc_ok = colab_runner._preflight_deferred_pyscf_profile(
+            work_dir=work_dir,
+            req=req,
+            repo_dir=mock_repo,
+            drive_root=self.sync_dir,
+            main_env_dir=fake_env,
+            stdout_log=stdout_log,
+            running_dir=running_dir,
+        )
+        self.assertEqual(rc_ok, 0)
+        self.assertIn("checked pyscf_high", stdout_log.read_text(encoding="utf-8"))
+
+        # 2. Invalid profile fails cleanly with the validation error message (not SyntaxError)
+        (work_dir / "pyscf_config.json").write_text(
+            json.dumps({"pyscf_high": {"xc": "INVALID"}}), encoding="utf-8"
+        )
+        rc_bad = colab_runner._preflight_deferred_pyscf_profile(
+            work_dir=work_dir,
+            req=req,
+            repo_dir=mock_repo,
+            drive_root=self.sync_dir,
+            main_env_dir=fake_env,
+            stdout_log=stdout_log,
+            running_dir=running_dir,
+        )
+        self.assertNotEqual(rc_bad, 0)
+        log_txt = stdout_log.read_text(encoding="utf-8")
+        self.assertNotIn("SyntaxError", log_txt)
+        self.assertIn("invalid xc in pyscf_high", log_txt)
+
+
 if __name__ == "__main__":
     unittest.main()

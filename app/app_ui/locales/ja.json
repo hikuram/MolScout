@@ -454,5 +454,12 @@
   "Choose one .xyz structure to preselect across all Follow-up workflows. Auto prioritizes converged TS, IRC endpoints, and optimized structures.": "Follow-up内の全メニューで優先選択する .xyz を指定します。自動では収束TS・IRC端点・最適化構造を優先します。",
   "Reload the original input files and settings into Submit to edit or rerun immediately.": "元ジョブの入力ファイルと設定をそのままSubmitへ装填します。条件を変更して再投入できます。",
   "No reusable structures or original inputs were found for this job.": "このジョブには再利用できる構造または元の入力ファイルが見つかりません。",
-  "Job is not completed. Generated structures and original inputs can still be sent to Submit.": "完了していないジョブです。生成済み構造または元の入力ファイルをSubmitへ送れます。"
+  "Job is not completed. Generated structures and original inputs can still be sent to Submit.": "完了していないジョブです。生成済み構造または元の入力ファイルをSubmitへ送れます。",
+  "Input source": "入力元",
+  "Atomic charge (PySCF)": "原子電荷 (PySCF)",
+  "Cross-backend ΔE": "異種MLIP ΔE",
+  "Module settings": "詳細モジュール設定",
+  "**Module Settings**": "**モジュール設定**",
+  "Sella internal & IRC step settings": "Sella 内部座標・IRC ステップ設定",
+  "Structure optimization is disabled while joining IRC trajectories.": "IRCの自動連結・間引きが有効なため、構造最適化はオフに固定されます。"
 }

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 from pathlib import Path
 from urllib.parse import urlencode, urlsplit, urlunsplit
 
@@ -46,6 +47,39 @@ DB_ARCHIVE_MERGED_STATE_KEY = "database_archive_merged_csv"
 DB_PENDING_MULTI_SELECTION_STATE_KEY = "database_pending_multi_selection"
 DB_PENDING_SELECTION_STATE_KEY = "database_pending_selection"
 DB_JOB_TABLE_SYNC_STATE_KEY = "database_job_table_sync"
+
+
+def _supports_param(fn, name: str) -> bool:
+    try:
+        return name in inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+def _session_jobs_column_config(job_ids: list[str]) -> dict:
+    """Build compact column widths tailored to 3-digit numeric IDs and legacy IDs."""
+    max_len = max((len(str(jid)) for jid in job_ids if jid), default=3)
+    text_col = st.column_config.TextColumn
+    pinned_kw = {"pinned": True} if _supports_param(text_col, "pinned") else {}
+
+    if max_len <= 4:
+        job_width: int | str = 58
+    elif max_len <= 10:
+        job_width = 96
+    else:
+        job_width = "small"
+
+    return {
+        "Job": text_col("Job", width=job_width, **pinned_kw),
+        "Method": text_col("Method", width=96),
+        "Steps": text_col(
+            "Steps",
+            width=64,
+            help="I=Initial Path, T=TSopt, R=IRC, V=Vibration/Thermo, E=Energy Refinement; -=disabled",
+        ),
+        "Status": text_col("Status", width=84),
+        "Job Note": text_col("Job Note", width="medium"),
+    }
 
 
 def current_query_session_id() -> str:
@@ -263,10 +297,9 @@ def render_session_sidebar(
 
         session = touch_session(selected_id)
         jobs = list_jobs(selected_id)
-        cols = st.columns(2)
-        cols[0].metric("Owner", session.get("owner_label", "anonymous"))
-        cols[1].metric("Jobs", len(jobs))
-        st.caption(f"Updated: {format_app_time(session.get('updated_at'))}")
+        owner = session.get("owner_label", "anonymous")
+        updated = format_app_time(session.get("updated_at"))
+        st.caption(f"{owner} · **{len(jobs)}** jobs · {updated}")
         if session.get("notes"):
             st.caption(session["notes"])
         return session
@@ -741,14 +774,13 @@ def _render_session_jobs_selector(
         }
         for item in jobs
     ]
-    table_height = min(245, 36 + 35 * len(rows))
-    column_config = {
-        "Job": st.column_config.TextColumn("Job", width="medium"),
-        "Method": st.column_config.TextColumn("Method", width="medium"),
-        "Steps": st.column_config.TextColumn("Steps", width="small", help="I=Initial Path, T=TSopt, R=IRC, V=Vibration/Thermo, E=Energy Refinement; -=disabled"),
-        "Status": st.column_config.TextColumn("Status", width="small"),
-        "Job Note": st.column_config.TextColumn("Job Note", width="large"),
-    }
+    table_height = min(220, 38 + 35 * len(rows))
+    column_config = _session_jobs_column_config(job_ids)
+    alt_kw = (
+        {"alt": "Session jobs list with ID, method, workflow steps, status, and note."}
+        if _supports_param(st.dataframe, "alt")
+        else {}
+    )
 
     st.markdown("**Session Jobs**")
     if not multi_enabled:
@@ -758,6 +790,7 @@ def _render_session_jobs_selector(
             width="stretch",
             height=table_height,
             column_config=column_config,
+            **alt_kw,
         )
         selected_job_ids = [active_job_id] if active_job_id in job_ids else []
         st.session_state[DB_SELECTED_JOB_IDS_STATE_KEY] = selected_job_ids
@@ -793,6 +826,7 @@ def _render_session_jobs_selector(
         selection_mode="multi-row",
         key=table_key,
         column_config=column_config,
+        **alt_kw,
     )
     raw_selected_rows = selection_event.selection.rows
     selected_rows = [
@@ -946,25 +980,24 @@ def render_database_sidebar(sessions: list[dict] | None = None) -> dict | None:
                     )
 
                     if selected_job:
-                        st.markdown("**Target Summary**")
-                        cols = st.columns(2)
-                        cols[0].metric("Status", selected_job.get("status") or "-")
-                        cols[1].metric(
-                            "Indexed Files",
-                            int(selected_job.get("artifact_catalog_count") or 0),
+                        from app_ui.badges import method_badge_md, status_badge_md, workflow_badges_md
+                        badge_line = " ".join(
+                            part for part in (
+                                status_badge_md(selected_job.get("status")),
+                                method_badge_md(method_display(selected_job)),
+                                workflow_badges_md(selected_job),
+                            ) if part
                         )
-                        method = method_display(selected_job)
-                        st.caption(f"Steps: {workflow_display(selected_job)}")
-                        st.caption(f"Method: {method}")
+                        st.markdown(badge_line)
+                        exit_label = "-" if selected_job.get("exit_code") is None else selected_job.get("exit_code")
+                        files_count = int(selected_job.get("artifact_catalog_count") or 0)
                         st.caption(
-                            f"Charge: {selected_job.get('charge', 0)} | "
-                            f"Multiplicity: {selected_job.get('mult', 1)}"
+                            f"Q={selected_job.get('charge', 0)} · M={selected_job.get('mult', 1)} · "
+                            f"Exit: {exit_label} · Files: {files_count} · "
+                            f"{format_app_time(selected_job.get('created_at'))}"
                         )
-                        st.caption(
-                            f"Created: {format_app_time(selected_job.get('created_at'))} | "
-                            f"Exit: {'-' if selected_job.get('exit_code') is None else selected_job.get('exit_code')}"
-                        )
-                        st.caption(f"Job Note: {selected_job.get('notes') or '-'}")
+                        if selected_job.get("notes"):
+                            st.caption(f"Note: {selected_job['notes']}")
 
                         with st.expander("Run Settings", expanded=False):
                             st.caption(
@@ -1043,15 +1076,13 @@ def render_database_sidebar(sessions: list[dict] | None = None) -> dict | None:
 
             share_url = _database_committed_share_url()
             if share_url:
-                st.caption("Share URL")
-                st.code(
-                    share_url,
-                    language=None,
-                    wrap_lines=False,
-                    height="content",
-                )
-
-            st.caption("Manual refresh only")
+                with st.expander("Share URL", expanded=False):
+                    st.code(
+                        share_url,
+                        language=None,
+                        wrap_lines=False,
+                        height="content",
+                    )
             return selected_job
 
 

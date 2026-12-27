@@ -282,5 +282,193 @@ class FollowupReloadTestCase(unittest.TestCase):
         self.assertFalse(cat_draft["values"]["do_refine"])
 
 
+
+    def test_submit_layout_order_theme_and_invariants(self) -> None:
+        import ast
+
+        views_src = (ROOT / "app" / "app_ui" / "views.py").read_text(encoding="utf-8")
+        tree = ast.parse(views_src)
+        fns = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
+
+        # Required by test_population_settings.py and test_colab_ui_and_modes.py
+        assert "5. Output Settings" in views_src
+        for required in (
+            "render_queue_panel",
+            "render_recent_finished_panel",
+            "render_job_submission",
+            "submit_path",
+            "render_concat_submission",
+            "submit_concat",
+            "inject_css",
+        ):
+            self.assertIn(required, fns)
+
+        # inject_css must not hardcode light/dark background hex colors
+        css_src = ast.get_source_segment(views_src, fns["inject_css"]) or ""
+        for forbidden in ("#ffffff", "#111827", "#dbe4ea", "#d97706", "stBaseButton-primary", "stMetric"):
+            self.assertNotIn(forbidden, css_src)
+
+        # In render_job_submission: Preset & Steps comes BEFORE Input files and Method Settings
+        sub_src = ast.get_source_segment(views_src, fns["render_job_submission"]) or ""
+        pos_preset = sub_src.index("**1. Preset & Steps**")
+        pos_steps = sub_src.index('WORKFLOW_STEP_FIELDS["initial_path"]')
+        pos_refine_in = sub_src.index("Optimize initial structures")
+        pos_optpts = sub_src.index("Extract optimized points (optpoints)")
+        pos_inputs = sub_src.index("**2. Input files**")
+        pos_module_hdr = sub_src.index('"**Module Settings**"')
+        pos_init_path = sub_src.index("render_initial_path_live_controls(")
+        pos_init_detail = sub_src.index("render_initial_path_selected_settings(")
+        pos_mod_body = sub_src.index("render_module_settings(")
+        pos_method = sub_src.index("**3. Method Settings**")
+        pos_tblite = sub_src.index('"TBLITE method"')
+        pos_refine_method = sub_src.index("render_refine_method_control(")
+        pos_params = sub_src.index("**4. Calculation Parameters**")
+        pos_output = sub_src.index("**5. Output Settings**")
+        self.assertTrue(
+            pos_preset
+            < pos_steps
+            < pos_refine_in
+            < pos_optpts
+            < pos_inputs
+            < pos_module_hdr
+            < pos_init_path
+            < pos_init_detail
+            < pos_mod_body
+            < pos_method
+            < pos_tblite
+            < pos_refine_method
+            < pos_params
+            < pos_output
+        )
+        self.assertNotIn("6. Extra Options", sub_src)
+        self.assertIn("top_left, top_right = st.columns([1.0, 1.12]", sub_src)
+        self.assertIn("bottom_left, bottom_right = st.columns([1.0, 1.12]", sub_src)
+        self.assertIn("include_refine_method=False", sub_src)
+        self.assertNotIn("stCaptionContainer", css_src)
+
+        # v9: CAT / Batch mirrors the exact same 2-row x 2-column order
+        cat_src = ast.get_source_segment(views_src, fns["render_concat_submission"]) or ""
+        c_steps = cat_src.index("**1. Batch processing steps (optional)**")
+        c_inputs = cat_src.index("**2. Input files**")
+        c_module = cat_src.index('"**Module Settings**"')
+        c_method = cat_src.index("**3. Method Settings**")
+        c_refine = cat_src.index("render_refine_method_control(")
+        c_params = cat_src.index("**4. Parameters**")
+        c_output = cat_src.index("**5. Output Settings**")
+        self.assertTrue(c_steps < c_inputs < c_module < c_method < c_refine < c_params < c_output)
+        self.assertIn("top_left, top_right = st.columns([1.0, 1.12]", cat_src)
+        self.assertIn("bottom_left, bottom_right = st.columns([1.0, 1.12]", cat_src)
+        # Ensure do_opt state is cleared BEFORE do_opt checkbox is instantiated
+        self.assertLess(
+            cat_src.index("st.session_state[do_opt_key] = False"),
+            cat_src.index('"structure optimization"'),
+        )
+
+        # No hardcoded theme.base or backgroundColor in .streamlit/config.toml
+        cfg_txt = (ROOT / "app" / ".streamlit" / "config.toml").read_text(encoding="utf-8")
+        self.assertNotIn("backgroundColor", cfg_txt)
+        self.assertNotIn("secondaryBackgroundColor", cfg_txt)
+
+    def test_sidebar_job_column_widths_adapt_to_3digit_and_legacy_ids(self) -> None:
+        import ast
+
+        sb_src = (ROOT / "app" / "app_ui" / "sidebar.py").read_text(encoding="utf-8")
+        tree = ast.parse(sb_src)
+        target_fns = [
+            n for n in tree.body
+            if isinstance(n, ast.FunctionDef) and n.name in {"_supports_param", "_session_jobs_column_config"}
+        ]
+
+        class FakeTextColumn:
+            def __init__(self, label, *, width=None, pinned=False, help=None):
+                self.label = label
+                self.width = width
+                self.pinned = pinned
+                self.help = help
+
+        import inspect as _inspect
+        ns = {
+            "inspect": _inspect,
+            "st": SimpleNamespace(column_config=SimpleNamespace(TextColumn=FakeTextColumn)),
+        }
+        mod = ast.fix_missing_locations(ast.Module(body=target_fns, type_ignores=[]))
+        exec(compile(mod, "sidebar.py", "exec"), ns)
+
+        cfg_3digit = ns["_session_jobs_column_config"](["001", "012", "999"])
+        self.assertEqual(cfg_3digit["Job"].width, 58)
+        self.assertTrue(cfg_3digit["Job"].pinned)
+        self.assertEqual(cfg_3digit["Steps"].width, 64)
+
+        cfg_legacy = ns["_session_jobs_column_config"](["001", "002-lite-workflow"])
+        self.assertEqual(cfg_legacy["Job"].width, "small")
+
+
+
+    def test_population_settings_isolated_ast_and_monitor_svg_card(self) -> None:
+        import ast
+        import html as _html
+        import math as _math
+
+        views_src = (ROOT / "app" / "app_ui" / "views.py").read_text(encoding="utf-8")
+        tree = ast.parse(views_src)
+        fns = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
+
+        # 1. Replicate test_population_settings.py's exact isolated FakeStreamlit test
+        class FakeStreamlit:
+            def __init__(self):
+                self.session_state = {
+                    "job_population_mulliken": True,
+                    "job_population_mbis": True,
+                    "job_population_hirshfeld": False,
+                    "job_population_export_mode": "fast",
+                    "job_population_grid_level": 3,
+                    "job_population_hirshfeld_xc": "PBE0",
+                }
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+            def expander(self, *args, **kwargs): return self
+            def columns(self, spec): return [self] * (spec if isinstance(spec, int) else len(spec))
+            def caption(self, *_): pass
+            def markdown(self, *_): pass
+            def checkbox(self, label, *, key, **kwargs): return self.session_state.get(key, kwargs.get("value", False))
+            def radio(self, label, options, *, key, **kwargs): return self.session_state.get(key, options[kwargs.get("index", 0)])
+            def number_input(self, label, *, key, **kwargs): return self.session_state.get(key, kwargs.get("value", 0))
+            def text_input(self, label, *, key, **kwargs): return self.session_state.get(key, kwargs.get("value", ""))
+
+        fake_st = FakeStreamlit()
+        pop_defaults = {
+            "population_mulliken": True,
+            "population_mbis": False,
+            "population_hirshfeld": False,
+            "population_export_mode": "compatible",
+            "population_grid_level": 5,
+            "population_hirshfeld_xc": "PBE",
+        }
+        ns = {
+            "st": fake_st,
+            "t": lambda value: value,
+            "POPULATION_UI_DEFAULTS": pop_defaults,
+            "widget_default_kwargs": lambda key, **defaults: {} if key in fake_st.session_state else defaults,
+        }
+        mod = ast.fix_missing_locations(ast.Module(body=[fns["render_population_output_settings"]], type_ignores=[]))
+        exec(compile(mod, "views.py", "exec"), ns)
+        vals = ns["render_population_output_settings"]("job")
+        self.assertTrue(vals["population_mbis"])
+        self.assertEqual(vals["population_export_mode"], "fast")
+        self.assertEqual(vals["population_grid_level"], 3)
+
+        # 2. Verify compact SVG monitor tile builder produces valid HTML + SVG
+        mon_ns = {"html": _html, "math": _math}
+        mon_mod = ast.fix_missing_locations(
+            ast.Module(body=[fns["sparkline_svg"], fns["_compact_monitor_card_html"]], type_ignores=[])
+        )
+        exec(compile(mon_mod, "views.py", "exec"), mon_ns)
+        card = mon_ns["_compact_monitor_card_html"]("CPU", "42%", "load 1.20", [10.0, 25.0, 42.0], color="#0f766e")
+        self.assertIn('class="mon-card"', card)
+        self.assertIn('class="mon-chart"', card)
+        self.assertIn("<svg ", card)
+        self.assertIn("42%", card)
+
+
 if __name__ == "__main__":
     unittest.main()

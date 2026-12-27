@@ -20,7 +20,7 @@ def memory_file(name, data):
 
 
 def xyz_input(prefix, name, *, disabled=False):
-    text = st.text_area(name, height=175, key=f"{prefix}_xyz_{name}", disabled=disabled,
+    text = st.text_area(name, height=130, key=f"{prefix}_xyz_{name}", disabled=disabled,
                         placeholder="2\nH2\nH 0 0 0\nH 0 0 0.74")
     if not disabled and text.strip():
         return memory_file(name, text.lstrip("\ufeff\r\n").encode("utf-8"))

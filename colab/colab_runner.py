@@ -110,15 +110,18 @@ def _preflight_deferred_pyscf_profile(
         return 0
 
     check_code = (
-        "import sys; from pathlib import Path; "
-        "from app_core.worker_contract import atomic_json, read_json; "
-        "from input_validation import split_issues, validate_pyscf_config_for_save; "
-        "p = Path(sys.argv[1]) / 'pyscf_config.json'; "
-        "s = read_json(p); "
-        "errs, warns = split_issues(validate_pyscf_config_for_save(s, profiles=(sys.argv[2],))); "
-        "[print(w, flush=True) for w in warns]; "
-        "if errs: raise SystemExit('\\n'.join(errs)); "
-        "atomic_json(p, s)"
+        "import sys\n"
+        "from pathlib import Path\n"
+        "from app_core.worker_contract import atomic_json, read_json\n"
+        "from input_validation import split_issues, validate_pyscf_config_for_save\n"
+        "p = Path(sys.argv[1]) / 'pyscf_config.json'\n"
+        "s = read_json(p)\n"
+        "errs, warns = split_issues(validate_pyscf_config_for_save(s, profiles=(sys.argv[2],)))\n"
+        "for w in warns:\n"
+        "    print(w, flush=True)\n"
+        "if errs:\n"
+        "    raise SystemExit('\\n'.join(errs))\n"
+        "atomic_json(p, s)\n"
     )
     env = build_worker_env(
         repo_dir=repo_dir,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import html
+import inspect
 import importlib.metadata
 import importlib.util
 import json
@@ -433,272 +434,227 @@ def sync_workflow_dependent_state(session_id: str, preset: str) -> None:
     st.session_state[tracker_key] = preset
 
 
+def _supports_st_param(fn, name: str) -> bool:
+    try:
+        return name in inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+
+
 def theme_mode() -> str:
+    """Return active theme ('light' or 'dark'), honoring the user's browser toggle."""
+    try:
+        ctx_theme = getattr(st.context, "theme", None)
+        ctx_type = getattr(ctx_theme, "type", None)
+        if ctx_type in {"light", "dark"}:
+            return str(ctx_type)
+    except Exception:
+        pass
     base = st.get_option("theme.base")
     return base if base in {"light", "dark"} else "light"
 
 
 def inject_css() -> None:
-    light = theme_mode() == "light"
-    if light:
-        card_bg = "#ffffff"
-        accent = "#0f766e"
-        accent_soft = "#ecfeff"
-        border = "#dbe4ea"
-        heading_muted = "#475569"
-        primary = "#d97706"
-        primary_hover = "#b45309"
-        shadow = "0 10px 30px rgba(15, 23, 42, 0.06)"
-    else:
-        card_bg = "#111827"
-        accent = "#5eead4"
-        accent_soft = "#0f2d35"
-        border = "#334155"
-        heading_muted = "#cbd5e1"
-        primary = "#f59e0b"
-        primary_hover = "#d97706"
-        shadow = "0 10px 30px rgba(2, 6, 23, 0.35)"
-
-    st.markdown(
-        f"""
+    """Apply balanced spacing and theme-variable styles without overriding text line-height or colors."""
+    st.html(
+        """
 <style>
-.block-container {{
-  padding-top: 4.5rem;
-}}
-.block-container h2 {{
-  color: {heading_muted};
-}}
-div[data-testid="stMetric"] {{
-  background: {card_bg};
-  border: 1px solid {border};
-  border-radius: 14px;
-  padding: 0.8rem 1rem;
-  box-shadow: {shadow};
-  min-height: 112px;
-}}
-div[data-testid="stMetricLabel"] {{
-  font-size: 0.82rem;
-}}
-div[data-testid="stMetricValue"] {{
-  font-size: clamp(1.15rem, 1rem + 0.45vw, 1.65rem);
-  line-height: 1.15;
-  overflow-wrap: anywhere;
-}}
-div[data-testid="stMetricDelta"] {{
-  font-size: 0.8rem;
-  overflow-wrap: anywhere;
-}}
-div[data-testid="stVerticalBlock"] div[data-testid="stExpander"] {{
-  border-radius: 12px;
-}}
-.app-badge {{
-  display: inline-block;
-  padding: 0.22rem 0.55rem;
-  border-radius: 999px;
-  background: {accent_soft};
-  color: {accent};
-  border: 1px solid {border};
-  font-size: 0.82rem;
-  margin-right: 0.4rem;
-}}
-.status-card {{
-  border: 1px solid {border};
-  border-radius: 14px;
-  background: {card_bg};
-  box-shadow: {shadow};
-  padding: 0.8rem 0.95rem;
-  margin-bottom: 0.7rem;
-  min-height: 116px;
-}}
-.status-card-label {{
-  font-size: 0.8rem;
-  color: {accent};
+/* Moderate layout spacing: preserve Streamlit default text line-height & Light/Dark colors */
+.block-container {
+  padding-top: 2.4rem;
+  padding-bottom: 1.8rem;
+}
+section[data-testid="stSidebar"] div[data-testid="stSidebarUserContent"] {
+  padding-top: 1.0rem;
+  padding-bottom: 1.25rem;
+}
+div[data-testid="stVerticalBlock"] {
+  gap: 0.72rem;
+}
+div[data-testid="stHorizontalBlock"] {
+  gap: 0.75rem;
+}
+div[data-testid="stVerticalBlockBorderWrapper"],
+div[data-testid="stForm"] {
+  padding: 0.85rem 1.0rem;
+}
+.block-container hr,
+section[data-testid="stSidebar"] hr {
+  margin: 0.65rem 0;
+}
+/* Compact single-DOM 2x2 SVG sidebar monitor */
+.mon-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.42rem;
+  margin: 0.25rem 0 0.35rem 0;
+}
+.mon-card {
+  border: 1px solid color-mix(in srgb, var(--text-color) 16%, transparent);
+  border-radius: 0.5rem;
+  background: var(--secondary-background-color);
+  padding: 0.42rem 0.52rem 0.36rem 0.52rem;
+  min-width: 0;
+}
+.mon-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 0.25rem;
+}
+.mon-label {
+  font-size: 0.7rem;
   font-weight: 700;
-  letter-spacing: 0.01em;
+  letter-spacing: 0.02em;
   text-transform: uppercase;
-}}
-.status-card-main {{
-  margin-top: 0.2rem;
-  font-size: 1.2rem;
+  opacity: 0.75;
+}
+.mon-val {
+  font-size: 0.94rem;
   font-weight: 700;
-  line-height: 1.15;
-}}
-.status-card-sub {{
-  margin-top: 0.25rem;
-  font-size: 0.86rem;
-  opacity: 0.78;
-}}
-.status-card-chart {{
-  margin-top: 0.5rem;
-  height: 42px;
-}}
-.status-card-chart svg {{
+  line-height: 1.25;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.mon-sub {
+  font-size: 0.72rem;
+  opacity: 0.72;
+  line-height: 1.3;
+  margin-top: 0.08rem;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.mon-chart {
+  margin-top: 0.24rem;
+  height: 24px;
+}
+.mon-chart svg {
   width: 100%;
-  height: 42px;
+  height: 24px;
   display: block;
-}}
-.status-card-chart path.area {{
-  opacity: 0.12;
-}}
-.status-card-chart path.line {{
+}
+.mon-chart path.area {
+  opacity: 0.16;
+}
+.mon-chart path.line {
   fill: none;
-  stroke-width: 2;
+  stroke-width: 1.7;
   stroke-linecap: round;
   stroke-linejoin: round;
-}}
-.job-table-header {{
+}
+.app-badge {
+  display: inline-block;
+  padding: 0.18rem 0.5rem;
+  border-radius: 999px;
+  background: var(--secondary-background-color);
+  color: var(--text-color);
+  border: 1px solid color-mix(in srgb, var(--text-color) 18%, transparent);
+  font-size: 0.8rem;
+  margin-right: 0.35rem;
+}
+.workflow-summary {
+  border: 1px solid color-mix(in srgb, var(--text-color) 16%, transparent);
+  border-radius: 0.5rem;
+  background: var(--secondary-background-color);
+  padding: 0.5rem 0.7rem;
+}
+.workflow-summary-label {
+  color: var(--primary-color);
+  font-size: 0.74rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  line-height: 1.3;
+}
+.workflow-summary-value {
+  margin-top: 0.16rem;
+  font-size: 0.92rem;
+  font-weight: 600;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+.workflow-step {
   display: grid;
-  grid-template-columns: 88px 1.1fr 1.2fr 0.9fr 1.1fr;
+  grid-template-columns: 2.6rem 3.8rem minmax(0, 1fr);
   gap: 0.65rem;
   align-items: center;
-  padding: 0.6rem 0.8rem;
-  border: 1px solid {border};
-  border-radius: 12px;
-  background: {accent_soft};
-  color: {accent};
-  font-size: 0.78rem;
-  font-weight: 700;
-  text-transform: uppercase;
-  letter-spacing: 0.01em;
-  margin-bottom: 0.35rem;
-}}
-div[role="radiogroup"] {{
-  gap: 0.5rem;
-}}
-div[data-baseweb="segmented-control"] {{
-  flex-wrap: wrap;
-  gap: 0.4rem;
-}}
-div[data-baseweb="segmented-control"] [role="radiogroup"] {{
-  background: transparent;
-  box-shadow: none;
-}}
-div[data-baseweb="segmented-control"] label {{
-  min-height: 2.4rem;
-}}
-div[data-baseweb="segmented-control"] label > div {{
-  font-size: 0.92rem;
-  font-weight: 600;
-  line-height: 1.2;
-  overflow-wrap: anywhere;
-}}
-div[data-testid="stBaseButton-primary"] > button {{
-  background: {primary};
-  border-color: {primary};
-  color: white;
-  font-weight: 600;
-}}
-div[data-testid="stBaseButton-primary"] > button:hover {{
-  background: {primary_hover};
-  border-color: {primary_hover};
-}}
-div[data-testid="stSelectbox"] label,
-div[data-testid="stFileUploader"] label,
-div[data-testid="stTextInput"] label,
-div[data-testid="stNumberInput"] label {{
-  font-size: 0.92rem;
-}}
-.workflow-summary {{
-  border: 1px solid {border};
-  border-radius: 12px;
-  background: {card_bg};
-  padding: 0.55rem 0.7rem;
-  min-height: 72px;
-}}
-.workflow-summary-label {{
-  color: {accent};
-  font-size: 0.74rem;
-  font-weight: 700;
-  text-transform: uppercase;
-  line-height: 1.2;
-}}
-.workflow-summary-value {{
-  margin-top: 0.18rem;
-  font-size: 0.94rem;
-  font-weight: 650;
-  line-height: 1.25;
-  overflow-wrap: anywhere;
-}}
-.workflow-step {{
-  display: grid;
-  grid-template-columns: 3.2rem 4.5rem minmax(0, 1fr);
-  gap: 0.75rem;
-  align-items: center;
-  border: 1px solid {border};
-  border-left: 4px solid {accent};
-  border-radius: 12px;
-  background: {card_bg};
-  padding: 0.62rem 0.75rem;
-  margin-bottom: 0.45rem;
-}}
-.workflow-step.inactive {{
-  opacity: 0.46;
-  border-left-color: {border};
+  border: 1px solid color-mix(in srgb, var(--text-color) 16%, transparent);
+  border-left: 3px solid var(--primary-color);
+  border-radius: 0.5rem;
+  background: var(--background-color);
+  padding: 0.5rem 0.7rem;
+  margin-bottom: 0.38rem;
+}
+.workflow-step.inactive {
+  opacity: 0.48;
+  border-left-color: color-mix(in srgb, var(--text-color) 20%, transparent);
   border-style: dashed;
-}}
-.workflow-step.base {{
-  border-left-color: {accent};
-}}
-.workflow-step-number {{
-  font-size: 0.9rem;
-  font-weight: 750;
+}
+.workflow-step.base {
+  border-left-color: var(--primary-color);
+}
+.workflow-step-number {
+  font-size: 0.86rem;
+  font-weight: 700;
   opacity: 0.72;
-}}
-.workflow-step-badge {{
+}
+.workflow-step-badge {
   justify-self: start;
-  min-width: 3.4rem;
+  min-width: 3rem;
   text-align: center;
   border-radius: 999px;
-  padding: 0.18rem 0.5rem;
-  font-size: 0.74rem;
-  font-weight: 750;
-  border: 1px solid {border};
-  background: {accent_soft};
-  color: {accent};
-}}
-.workflow-step-badge.off {{
+  padding: 0.14rem 0.45rem;
+  font-size: 0.72rem;
+  font-weight: 700;
+  border: 1px solid color-mix(in srgb, var(--primary-color) 40%, transparent);
+  background: color-mix(in srgb, var(--primary-color) 12%, transparent);
+  color: var(--primary-color);
+}
+.workflow-step-badge.off {
   background: transparent;
+  border-color: color-mix(in srgb, var(--text-color) 20%, transparent);
   color: inherit;
-}}
-.workflow-step-title {{
-  font-size: 0.96rem;
-  font-weight: 650;
-  line-height: 1.25;
+}
+.workflow-step-title {
+  font-size: 0.92rem;
+  font-weight: 600;
+  line-height: 1.35;
   overflow-wrap: anywhere;
-}}
-.workflow-step-detail {{
-  margin-top: 0.15rem;
-  font-size: 0.78rem;
-  line-height: 1.25;
-  opacity: 0.72;
+}
+.workflow-step-detail {
+  margin-top: 0.12rem;
+  font-size: 0.8rem;
+  line-height: 1.4;
+  opacity: 0.78;
   overflow-wrap: anywhere;
-}}
-.workflow-methods {{
+}
+.workflow-methods {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 0.45rem;
-  margin: -0.2rem 0 0.5rem 8.45rem;
-}}
-.workflow-method {{
-  border: 1px solid {border};
+  gap: 0.4rem;
+  margin: -0.1rem 0 0.4rem 7rem;
+}
+.workflow-method {
+  border: 1px solid color-mix(in srgb, var(--text-color) 18%, transparent);
   border-radius: 999px;
-  padding: 0.24rem 0.55rem;
+  padding: 0.18rem 0.5rem;
   text-align: center;
-  font-size: 0.78rem;
-  font-weight: 650;
-  opacity: 0.58;
-}}
-.workflow-method.active {{
-  color: {accent};
-  background: {accent_soft};
+  font-size: 0.76rem;
+  font-weight: 600;
+  opacity: 0.62;
+}
+.workflow-method.active {
+  color: var(--primary-color);
+  border-color: color-mix(in srgb, var(--primary-color) 45%, transparent);
+  background: color-mix(in srgb, var(--primary-color) 12%, transparent);
   opacity: 1;
-}}
-.workflow-method.disabled {{
-  opacity: 0.34;
-}}
+}
+.workflow-method.disabled {
+  opacity: 0.35;
+}
 </style>
-""",
-        unsafe_allow_html=True,
+"""
     )
 
 
@@ -1457,21 +1413,53 @@ def selectbox_default_kwargs(key: str, options: list[str], default: str) -> dict
     return {"index": options.index(default)}
 
 
-def render_dmf_settings(prefix: str) -> dict[str, object]:
-    with st.expander("DMF settings", expanded=True):
-        dmf_cols = st.columns(3)
-        nmove_key = f"{prefix}_nmove"
-        convergence_key = f"{prefix}_dmf_convergence"
-        update_key = f"{prefix}_update_teval"
-        convergence_options = ["tight", "normal", "loose"]
-        nmove = dmf_cols[0].number_input("NMOVE", min_value=1, step=1, key=nmove_key, **widget_default_kwargs(nmove_key, value=40))
+def render_dmf_settings(prefix: str, *, inline: bool = True) -> dict[str, object]:
+    nmove_key = f"{prefix}_nmove"
+    convergence_key = f"{prefix}_dmf_convergence"
+    update_key = f"{prefix}_update_teval"
+    convergence_options = ["tight", "normal", "loose"]
+
+    if inline:
+        dmf_cols = st.columns(2, vertical_alignment="bottom")
+        nmove = dmf_cols[0].number_input(
+            "NMOVE",
+            min_value=1,
+            step=1,
+            key=nmove_key,
+            **widget_default_kwargs(nmove_key, value=40),
+        )
         dmf_convergence = dmf_cols[1].selectbox(
             "DMF convergence",
             convergence_options,
             key=convergence_key,
             **selectbox_default_kwargs(convergence_key, convergence_options, "tight"),
         )
-        update_teval = dmf_cols[2].checkbox("UPDATE_TEVAL", key=update_key, **widget_default_kwargs(update_key, value=False))
+        update_teval = st.checkbox(
+            "UPDATE_TEVAL",
+            key=update_key,
+            **widget_default_kwargs(update_key, value=False),
+        )
+    else:
+        with st.expander("DMF settings", expanded=True):
+            dmf_cols = st.columns(3, vertical_alignment="bottom")
+            nmove = dmf_cols[0].number_input(
+                "NMOVE",
+                min_value=1,
+                step=1,
+                key=nmove_key,
+                **widget_default_kwargs(nmove_key, value=40),
+            )
+            dmf_convergence = dmf_cols[1].selectbox(
+                "DMF convergence",
+                convergence_options,
+                key=convergence_key,
+                **selectbox_default_kwargs(convergence_key, convergence_options, "tight"),
+            )
+            update_teval = dmf_cols[2].checkbox(
+                "UPDATE_TEVAL",
+                key=update_key,
+                **widget_default_kwargs(update_key, value=False),
+            )
     return {
         "nmove": nmove,
         "dmf_convergence": dmf_convergence,
@@ -1479,13 +1467,20 @@ def render_dmf_settings(prefix: str) -> dict[str, object]:
     }
 
 
-def render_neb_settings(prefix: str) -> dict[str, object]:
-    with st.expander("NEB settings", expanded=True):
-        neb_cols = st.columns(3)
-        images_key = f"{prefix}_neb_images"
-        spring_key = f"{prefix}_neb_spring_constant"
-        climb_key = f"{prefix}_neb_climb"
-        neb_images = neb_cols[0].number_input("NEB images", min_value=2, step=1, key=images_key, **widget_default_kwargs(images_key, value=10))
+def render_neb_settings(prefix: str, *, inline: bool = True) -> dict[str, object]:
+    images_key = f"{prefix}_neb_images"
+    spring_key = f"{prefix}_neb_spring_constant"
+    climb_key = f"{prefix}_neb_climb"
+
+    if inline:
+        neb_cols = st.columns(2, vertical_alignment="bottom")
+        neb_images = neb_cols[0].number_input(
+            "NEB images",
+            min_value=2,
+            step=1,
+            key=images_key,
+            **widget_default_kwargs(images_key, value=10),
+        )
         neb_spring_constant = neb_cols[1].number_input(
             "NEB spring constant",
             min_value=0.01,
@@ -1494,7 +1489,34 @@ def render_neb_settings(prefix: str) -> dict[str, object]:
             key=spring_key,
             **widget_default_kwargs(spring_key, value=0.1),
         )
-        neb_climb = neb_cols[2].checkbox("NEB climb", key=climb_key, **widget_default_kwargs(climb_key, value=True))
+        neb_climb = st.checkbox(
+            "NEB climb",
+            key=climb_key,
+            **widget_default_kwargs(climb_key, value=True),
+        )
+    else:
+        with st.expander("NEB settings", expanded=True):
+            neb_cols = st.columns(3, vertical_alignment="bottom")
+            neb_images = neb_cols[0].number_input(
+                "NEB images",
+                min_value=2,
+                step=1,
+                key=images_key,
+                **widget_default_kwargs(images_key, value=10),
+            )
+            neb_spring_constant = neb_cols[1].number_input(
+                "NEB spring constant",
+                min_value=0.01,
+                step=0.01,
+                format="%.3f",
+                key=spring_key,
+                **widget_default_kwargs(spring_key, value=0.1),
+            )
+            neb_climb = neb_cols[2].checkbox(
+                "NEB climb",
+                key=climb_key,
+                **widget_default_kwargs(climb_key, value=True),
+            )
     return {
         "neb_images": neb_images,
         "neb_spring_constant": neb_spring_constant,
@@ -1690,11 +1712,13 @@ def render_initial_path_selected_settings(
     init_path_method: str,
     current_scan_value: float | None = None,
     current_scan_error: str | None = None,
+    *,
+    inline: bool = True,
 ) -> dict[str, object]:
     if init_path_method == "DMF":
-        render_dmf_settings(prefix)
+        render_dmf_settings(prefix, inline=inline)
     elif init_path_method == "NEB":
-        render_neb_settings(prefix)
+        render_neb_settings(prefix, inline=inline)
     elif init_path_method == "SCAN":
         render_scan_settings(prefix, current_scan_value=current_scan_value, current_scan_error=current_scan_error)
     return collect_initial_path_settings(prefix)
@@ -1704,6 +1728,7 @@ def render_method_live_controls(
     prefix: str,
     *,
     mf_scan_on: bool = False,
+    bordered: bool = True,
 ) -> tuple[str, str, str, bool]:
     method_key = f"{prefix}_method"
     custom_key = f"{prefix}_custom"
@@ -1731,10 +1756,11 @@ def render_method_live_controls(
     else:
         orbmol_index = 0
 
-    with st.container(border=True):
+    with st.container(border=bordered):
         if mf_scan_on:
-            st.markdown(t("**MF-SCAN calculation levels**"))
-            mf_cols = st.columns([1, 1.1, 1.35, 2.0])
+            if bordered:
+                st.markdown(t("**MF-SCAN calculation levels**"))
+            mf_cols = st.columns([1, 1.1, 1.35, 1.9], vertical_alignment="bottom")
             mf_cols[0].selectbox(
                 t("DFT level"),
                 ["pyscf"],
@@ -1756,7 +1782,6 @@ def render_method_live_controls(
                 **selectbox_default_kwargs(alpb_key, alpb_options, "None"),
             )
             with mf_cols[3]:
-                st.markdown(t("**Execution mode**"))
                 guide_label = f"OrbMol {orbmol_version}"
                 if alpb_solvent != "None":
                     guide_label += f" + ALPB ({alpb_solvent})"
@@ -1769,39 +1794,48 @@ def render_method_live_controls(
             )
             return "pyscf", str(orbmol_version), str(alpb_solvent), alpb_solvent != "None"
 
-        st.markdown("**Calculation method**")
-        method_cols = st.columns(4)
-        method_choice = method_cols[0].selectbox("Method", ui_method_options, key=method_key)
-        method = (
-            method_cols[1].text_input("custom method", key=custom_key)
-            if method_choice == "custom"
-            else str(method_choice)
+        if bordered:
+            st.markdown("**Calculation method**")
+        show_custom = st.session_state.get(method_key) == "custom"
+        method_cols = st.columns(
+            [1.15, 1.0, 1.0, 1.1] if show_custom else [1.25, 1.0, 1.15],
+            vertical_alignment="bottom",
         )
+        method_choice = method_cols[0].selectbox("Method", ui_method_options, key=method_key)
+        if method_choice == "custom":
+            custom_col = method_cols[1] if show_custom else method_cols[0]
+            method = custom_col.text_input("custom method", key=custom_key)
+            variant_col = method_cols[2] if show_custom else method_cols[1]
+            alpb_col = method_cols[3] if show_custom else method_cols[2]
+        else:
+            method = str(method_choice)
+            variant_col = method_cols[2] if show_custom else method_cols[1]
+            alpb_col = method_cols[3] if show_custom else method_cols[2]
         is_orbmol = method == "orbmol"
         if not is_orbmol:
             st.session_state[alpb_key] = "None"
         if method == "so3lr-tauri":
             tauri_key = f"{prefix}_tauri_size"
             st.session_state.setdefault(tauri_key, DEFAULT_TAURI_SIZE)
-            method_cols[2].selectbox("Tauri size", list(TAURI_SIZES), key=tauri_key,
-                                     format_func=lambda size: size.upper())
+            variant_col.selectbox("Tauri size", list(TAURI_SIZES), key=tauri_key,
+                                  format_func=lambda size: size.upper())
             orbmol_version = st.session_state.get(orbmol_key, DEFAULT_ORBMOL_VERSION)
         elif method == "upet-omol":
             upet_key = f"{prefix}_upet_size"
             st.session_state.setdefault(upet_key, DEFAULT_UPET_SIZE)
-            method_cols[2].selectbox("PET-OMol size", list(UPET_SIZES), key=upet_key,
-                                     format_func=lambda size: size.upper())
+            variant_col.selectbox("PET-OMol size", list(UPET_SIZES), key=upet_key,
+                                  format_func=lambda size: size.upper())
             orbmol_version = st.session_state.get(orbmol_key, DEFAULT_ORBMOL_VERSION)
         elif method == "hyff-mol-pro":
             orbmol_version = st.session_state.get(orbmol_key, DEFAULT_ORBMOL_VERSION)
-            method_cols[2].caption(t("HyFF-Mol-Pro v1.5 · vacuum · FP32"))
+            variant_col.caption(t("HyFF-Mol-Pro v1.5 · vacuum · FP32"))
         else:
-            orbmol_version = method_cols[2].selectbox(
+            orbmol_version = variant_col.selectbox(
                 "OrbMol version", ORBMOL_VERSION_OPTIONS, key=orbmol_key,
                 disabled=not is_orbmol,
                 **({} if orbmol_key in st.session_state else {"index": orbmol_index}),
             )
-        alpb_solvent = method_cols[3].selectbox(
+        alpb_solvent = alpb_col.selectbox(
             "Add ALPB solvent",
             alpb_options,
             key=alpb_key,
@@ -2071,7 +2105,12 @@ def render_concat_workflow_preview_dialog(
 
 
 def render_cross_backend_settings(
-    prefix: str, *, eligible: bool = True, allow_optpoints: bool = True, cross_worker: bool = False
+    prefix: str,
+    *,
+    eligible: bool = True,
+    allow_optpoints: bool = True,
+    cross_worker: bool = False,
+    use_popover: bool = False,
 ) -> dict[str, object]:
     """Optional secondary MLIP single points, independent of the Primary path."""
     if not eligible:
@@ -2082,7 +2121,12 @@ def render_cross_backend_settings(
             key = f"{prefix}_{name}"
             if key in st.session_state:
                 st.session_state[key] = st.session_state[key]
-        with st.expander(t("Cross-backend MLIP Delta E (optional)"), expanded=False):
+        container = (
+            st.popover(t("Cross-backend ΔE") + ": N/A", icon=":material/compare_arrows:", disabled=True)
+            if use_popover and hasattr(st, "popover")
+            else st.expander(t("Cross-backend MLIP Delta E (optional)"), expanded=False)
+        )
+        with container:
             st.radio(
                 t("Evaluation model"), ["none"],
                 format_func=lambda _: t("None (default)"), horizontal=True,
@@ -2100,7 +2144,14 @@ def render_cross_backend_settings(
         if st.session_state.get(model_key, "none") not in options:
             st.session_state[model_key] = "none"
         target = "optpoints" if allow_optpoints else "initial_path"
-        with st.expander(t("Cross-backend MLIP Delta E (optional)"), expanded=False):
+        current_model = str(st.session_state.get(model_key, "none"))
+        pop_label = f"{t('Cross-backend ΔE')}: {current_model}"
+        container = (
+            st.popover(pop_label, icon=":material/compare_arrows:")
+            if use_popover and hasattr(st, "popover")
+            else st.expander(t("Cross-backend MLIP Delta E (optional)"), expanded=False)
+        )
+        with container:
             model = st.selectbox("Evaluation model", options, key=model_key,
                 **selectbox_default_kwargs(model_key, options, "none"))
             precision = "float32" if model == "hyff-mol-pro" else "float64"
@@ -2110,12 +2161,18 @@ def render_cross_backend_settings(
         return {"cross_worker": True, "cross_model": model, "cross_precision": precision, "cross_source": target}
 
     values: dict[str, object] = {}
-    with st.expander(t("Cross-backend MLIP Delta E (optional)"), expanded=False):
+    model_key = f"{prefix}_cross_model"
+    current_model = str(st.session_state.get(model_key, "none"))
+    container = (
+        st.popover(f"{t('Cross-backend ΔE')}: {current_model}", icon=":material/compare_arrows:")
+        if use_popover and hasattr(st, "popover")
+        else st.expander(t("Cross-backend MLIP Delta E (optional)"), expanded=False)
+    )
+    with container:
         st.caption(t(
             "Evaluate existing Primary OrbMol Delta E structures with PET-OMol-S/L. "
             "PET is vacuum-only; an ALPB Primary is not a like-for-like energy model."
         ))
-        model_key = f"{prefix}_cross_model"
         model_options = ["none", "pet-omol-s", "pet-omol-l"]
         model_labels = {
             "none": t("None (default)"),
@@ -2162,7 +2219,7 @@ def render_cross_backend_settings(
     return values
 
 
-def render_population_output_settings(prefix: str) -> dict[str, object]:
+def render_population_output_settings(prefix: str, *, use_popover: bool = False) -> dict[str, object]:
     """PySCF export options shared by regular jobs and concatenation jobs.
 
     Always show editable controls, even when Energy Refine is currently off:
@@ -2170,7 +2227,12 @@ def render_population_output_settings(prefix: str) -> dict[str, object]:
     The selected options are therefore staged for the next refinement job.
     """
     settings: dict[str, object] = {}
-    with st.expander(t("Atomic charge analysis (PySCF Energy Refine)"), expanded=False):
+    container = (
+        st.popover(t("Atomic charge (PySCF)"), icon=":material/electric_bolt:")
+        if use_popover and hasattr(st, "popover")
+        else st.expander(t("Atomic charge analysis (PySCF Energy Refine)"), expanded=False)
+    )
+    with container:
         st.caption(t(
             "Applies only when Energy Refine is enabled. These options do not "
             "start an additional calculation stage."
@@ -2247,53 +2309,75 @@ def population_refinement_files(settings: dict[str, object]) -> str:
     return "*_refine_pyscf.json / *.molden"
 
 
+def render_refine_method_control(prefix: str) -> str:
+    """Render the PySCF refinement level selector for 3. Method Settings."""
+    refine_calc_key = f"{prefix}_refine_calc_type"
+    refine_calc_options = ["pyscf_high", "pyscf"]
+    return str(
+        st.selectbox(
+            "Refine method",
+            refine_calc_options,
+            key=refine_calc_key,
+            **selectbox_default_kwargs(refine_calc_key, refine_calc_options, "pyscf_high"),
+        )
+    )
+
+
 def render_module_settings(
     prefix: str,
     *,
     include_initial_path_method: bool,
     current_scan_value: float | None = None,
     current_scan_error: str | None = None,
+    inline: bool = True,
+    include_refine_method: bool = True,
 ) -> dict:
+    del current_scan_value, current_scan_error
     values: dict[str, object] = {}
-    with st.expander("Detailed Module Settings", expanded=False):
-        st.caption(t('Module settings equivalent to `core/default_config.py`, applied only to this job.'))
+    if include_initial_path_method:
+        values.update(collect_initial_path_settings(prefix))
+    else:
+        values["init_path_method"] = "CAT"
+        values["nmove"] = 40
+        values["dmf_convergence"] = "tight"
+        values["update_teval"] = False
+        values["neb_images"] = 10
+        values["neb_spring_constant"] = 0.1
+        values["neb_climb"] = True
+        values["scan_preset"] = "custom"
+        values["scan_type"] = "bond"
+        values["scan_indices_text"] = "0,1"
+        values["scan_steps"] = 10
+        values["scan_step_mode"] = "steps"
+        values["scan_step_size"] = 0.05
+        values["scan_range_mode"] = "auto_to_absolute"
+        values["scan_start_auto"] = True
+        values["scan_start_val"] = 0.0
+        values["scan_end_val"] = 2.0
+        values["scan_start_delta"] = 0.0
+        values["scan_end_delta"] = 1.0
 
-        if include_initial_path_method:
-            values.update(collect_initial_path_settings(prefix))
-            
+    use_sella_key = f"{prefix}_use_sella_in_opt"
+    opt_fmax_key = f"{prefix}_opt_fmax"
+    tsopt_fmax_key = f"{prefix}_tsopt_fmax"
+    refine_calc_key = f"{prefix}_refine_calc_type"
+    sella_auto_key = f"{prefix}_sella_internal_auto"
+    sella_internal_key = f"{prefix}_sella_internal"
+    irc_dx_init_key = f"{prefix}_irc_dx_init"
+    irc_dx_max_key = f"{prefix}_irc_dx_max"
+    irc_dx_min_key = f"{prefix}_irc_dx_min"
+    optpoints_again_key = f"{prefix}_opt_optpoints_again_on"
+    fixed_atoms_key = f"{prefix}_fixed_atoms_text"
+
+    def _render_body() -> None:
+        if include_refine_method:
+            values["refine_calc_type"] = render_refine_method_control(prefix)
         else:
-            values["init_path_method"] = "CAT"
-            values["nmove"] = 40
-            values["dmf_convergence"] = "tight"
-            values["update_teval"] = False
-            values["neb_images"] = 10
-            values["neb_spring_constant"] = 0.1
-            values["neb_climb"] = True
-            values["scan_preset"] = "custom"
-            values["scan_type"] = "bond"
-            values["scan_indices_text"] = "0,1"
-            values["scan_steps"] = 10
-            values["scan_step_mode"] = "steps"
-            values["scan_step_size"] = 0.05
-            values["scan_range_mode"] = "auto_to_absolute"
-            values["scan_start_auto"] = True
-            values["scan_start_val"] = 0.0
-            values["scan_end_val"] = 2.0
-            values["scan_start_delta"] = 0.0
-            values["scan_end_delta"] = 1.0
+            values["refine_calc_type"] = str(st.session_state.get(refine_calc_key, "pyscf_high"))
 
-        opt_cols = st.columns(4)
-        use_sella_key = f"{prefix}_use_sella_in_opt"
-        opt_fmax_key = f"{prefix}_opt_fmax"
-        tsopt_fmax_key = f"{prefix}_tsopt_fmax"
-        refine_calc_key = f"{prefix}_refine_calc_type"
-        refine_calc_options = ["pyscf_high", "pyscf"]
-        values["use_sella_in_opt"] = opt_cols[0].checkbox(
-            t('Use Sella for optimization'),
-            key=use_sella_key,
-            **widget_default_kwargs(use_sella_key, value=False),
-        )
-        values["opt_fmax"] = opt_cols[1].number_input(
+        # Convergence tolerances (OPT / TSOPT fmax)
+        fmax_cols = st.columns(2, vertical_alignment="bottom")
+        values["opt_fmax"] = fmax_cols[0].number_input(
             "OPT fmax",
             min_value=0.0001,
             step=0.001,
@@ -2301,7 +2385,7 @@ def render_module_settings(
             key=opt_fmax_key,
             **widget_default_kwargs(opt_fmax_key, value=0.01),
         )
-        values["tsopt_fmax"] = opt_cols[2].number_input(
+        values["tsopt_fmax"] = fmax_cols[1].number_input(
             "TSOPT fmax",
             min_value=0.0001,
             step=0.0001,
@@ -2309,72 +2393,82 @@ def render_module_settings(
             key=tsopt_fmax_key,
             **widget_default_kwargs(tsopt_fmax_key, value=0.0004),
         )
-        values["refine_calc_type"] = opt_cols[3].selectbox(
-            "Refine method",
-            refine_calc_options,
-            key=refine_calc_key,
-            **selectbox_default_kwargs(refine_calc_key, refine_calc_options, "pyscf_high"),
-        )
 
-        sella_cols = st.columns(4)
-        sella_auto_key = f"{prefix}_sella_internal_auto"
-        sella_internal_key = f"{prefix}_sella_internal"
-        irc_dx_init_key = f"{prefix}_irc_dx_init"
-        irc_dx_max_key = f"{prefix}_irc_dx_max"
-        values["sella_internal_auto"] = sella_cols[0].checkbox(
-            "SELLA internal auto",
-            key=sella_auto_key,
-            **widget_default_kwargs(sella_auto_key, value=True),
-        )
-        values["sella_internal"] = sella_cols[1].checkbox(
-            "SELLA internal",
-            key=sella_internal_key,
-            **widget_default_kwargs(sella_internal_key, value=True),
-        )
-        values["irc_dx_init"] = sella_cols[2].number_input(
-            "IRC dx init",
-            min_value=0.001,
-            step=0.01,
-            format="%.3f",
-            key=irc_dx_init_key,
-            **widget_default_kwargs(irc_dx_init_key, value=0.06),
-        )
-        values["irc_dx_max"] = sella_cols[3].number_input(
-            "IRC dx max",
-            min_value=0.001,
-            step=0.01,
-            format="%.3f",
-            key=irc_dx_max_key,
-            **widget_default_kwargs(irc_dx_max_key, value=0.12),
-        )
-
-        tail_cols = st.columns(3)
-        irc_dx_min_key = f"{prefix}_irc_dx_min"
-        optpoints_again_key = f"{prefix}_opt_optpoints_again_on"
-        fixed_atoms_key = f"{prefix}_fixed_atoms_text"
-        values["irc_dx_min"] = tail_cols[0].number_input(
-            "IRC dx min",
-            min_value=0.001,
-            step=0.01,
-            format="%.3f",
-            key=irc_dx_min_key,
-            **widget_default_kwargs(irc_dx_min_key, value=0.02),
-        )
+        # Optimizer options & fixed atoms
         if include_initial_path_method:
-            values["opt_optpoints_again_on"] = tail_cols[1].checkbox(
+            opt_flag_cols = st.columns(2)
+            values["use_sella_in_opt"] = opt_flag_cols[0].checkbox(
+                t('Use Sella for optimization'),
+                key=use_sella_key,
+                **widget_default_kwargs(use_sella_key, value=False),
+            )
+            values["opt_optpoints_again_on"] = opt_flag_cols[1].checkbox(
                 t('Re-optimize optpoints'),
                 key=optpoints_again_key,
                 **widget_default_kwargs(optpoints_again_key, value=False),
             )
         else:
+            values["use_sella_in_opt"] = st.checkbox(
+                t('Use Sella for optimization'),
+                key=use_sella_key,
+                **widget_default_kwargs(use_sella_key, value=False),
+            )
             values["opt_optpoints_again_on"] = False
+
         values["fixed_atoms_text"] = st.text_input(
             "Fixed atoms",
             key=fixed_atoms_key,
+            placeholder="0,1,2",
             help=t('Comma-separated atom indices. Example: 0,1,2'),
             **widget_default_kwargs(fixed_atoms_key, value=""),
         )
-        
+
+        # Secondary Sella internal & IRC step parameters
+        with st.expander(t("Sella internal & IRC step settings"), expanded=False):
+            s_cols = st.columns(2)
+            values["sella_internal_auto"] = s_cols[0].checkbox(
+                "SELLA internal auto",
+                key=sella_auto_key,
+                **widget_default_kwargs(sella_auto_key, value=True),
+            )
+            values["sella_internal"] = s_cols[1].checkbox(
+                "SELLA internal",
+                key=sella_internal_key,
+                **widget_default_kwargs(sella_internal_key, value=True),
+            )
+            dx_cols = st.columns(3)
+            values["irc_dx_init"] = dx_cols[0].number_input(
+                "IRC dx init",
+                min_value=0.001,
+                step=0.01,
+                format="%.3f",
+                key=irc_dx_init_key,
+                **widget_default_kwargs(irc_dx_init_key, value=0.06),
+            )
+            values["irc_dx_max"] = dx_cols[1].number_input(
+                "IRC dx max",
+                min_value=0.001,
+                step=0.01,
+                format="%.3f",
+                key=irc_dx_max_key,
+                **widget_default_kwargs(irc_dx_max_key, value=0.12),
+            )
+            values["irc_dx_min"] = dx_cols[2].number_input(
+                "IRC dx min",
+                min_value=0.001,
+                step=0.01,
+                format="%.3f",
+                key=irc_dx_min_key,
+                **widget_default_kwargs(irc_dx_min_key, value=0.02),
+            )
+
+    if inline:
+        _render_body()
+    else:
+        with st.expander("Detailed Module Settings", expanded=False):
+            st.caption(t('Module settings equivalent to `core/default_config.py`, applied only to this job.'))
+            _render_body()
+
     return values
 
 
@@ -2450,6 +2544,42 @@ def sparkline_svg(
 """
 
 
+def _compact_monitor_card_html(
+    label: str,
+    main_text: str,
+    sub_text: str,
+    history: list[float | None] | None,
+    *,
+    color: str,
+    chart_min: float | None = 0.0,
+    chart_max: float | None = 100.0,
+) -> str:
+    """Build one compact, theme-adaptive HTML/SVG monitor tile."""
+    svg_html = ""
+    if history:
+        raw_svg = sparkline_svg(
+            history,
+            color=color,
+            width=160,
+            height=24,
+            min_value=chart_min,
+            max_value=chart_max,
+        )
+        if raw_svg:
+            svg_html = raw_svg.replace('class="status-card-chart"', 'class="mon-chart"')
+    title_attr = html.escape(f"{label}: {main_text} ({sub_text})", quote=True)
+    return (
+        f'<div class="mon-card" title="{title_attr}">'
+        f'<div class="mon-head">'
+        f'<span class="mon-label">{html.escape(label)}</span>'
+        f'<span class="mon-val">{html.escape(main_text)}</span>'
+        f'</div>'
+        f'<div class="mon-sub">{html.escape(sub_text)}</div>'
+        f'{svg_html}'
+        f'</div>'
+    )
+
+
 def render_resource_card(
     label: str,
     main_text: str,
@@ -2460,17 +2590,17 @@ def render_resource_card(
     chart_min: float | None = None,
     chart_max: float | None = None,
 ) -> None:
-    chart_html = sparkline_svg(history or [], color=color, min_value=chart_min, max_value=chart_max) if history else ""
-    st.markdown(
-        f"""
-<div class="status-card">
-  <div class="status-card-label">{label}</div>
-  <div class="status-card-main">{main_text}</div>
-  <div class="status-card-sub">{sub_text}</div>
-  {chart_html}
-</div>
-""",
-        unsafe_allow_html=True,
+    """Render a single compact, theme-adaptive HTML/SVG resource card."""
+    st.html(
+        _compact_monitor_card_html(
+            label,
+            main_text,
+            sub_text,
+            history,
+            color=color,
+            chart_min=chart_min,
+            chart_max=chart_max,
+        )
     )
 
 
@@ -2481,21 +2611,17 @@ def render_queue_status_card(queue_state_label: str, queued_count: int, running_
     if stopping_count:
         extra_bits.append(f"{stopping_count} stopping")
     if extra_bits:
-        extra_text = " | ".join(extra_bits)
+        extra_text = " · ".join(extra_bits)
     elif queue_state_label == "Held":
-        extra_text = "Dispatch paused by storage protection"
+        extra_text = "paused (storage protection)"
     else:
-        extra_text = "No active worker task"
-    st.markdown(
-        f"""
-<div class="status-card">
-  <div class="status-card-label">Queue</div>
-  <div class="status-card-main">{queue_state_label}</div>
-  <div class="status-card-sub">{queued_count} waiting | {extra_text}</div>
-</div>
-""",
-        unsafe_allow_html=True,
-    )
+        extra_text = "idle"
+    badge_color = {
+        "Running": "blue",
+        "Stopping": "orange",
+        "Held": "red",
+    }.get(queue_state_label, "gray")
+    st.markdown(f":{badge_color}-badge[{queue_state_label}] **{queued_count}** waiting · {extra_text}")
 
 
 @st.fragment(run_every=AUTO_REFRESH_SECONDS)
@@ -2504,17 +2630,18 @@ def sidebar_monitor_fragment() -> None:
         snapshot = system_snapshot()
         disk = snapshot["disk"]
         storage_admission = snapshot.get("storage_admission", {})
-        st.markdown("## :material/monitoring: Monitor")
+        st.markdown("### :material/monitoring: Monitor")
         st.caption(t("Colab-only GUI container (local GPU worker disabled)"))
         disk_used = disk.get("used_gb")
         disk_total = disk.get("total_gb")
         disk_free = disk.get("free_gb")
         disk_pct = disk.get("used_pct")
         if all(isinstance(value, (int, float)) for value in (disk_used, disk_total, disk_free, disk_pct)):
-            st.caption(f"Disk: {disk_used:.1f}/{disk_total:.1f} GB | {disk_pct:.0f}% used | {disk_free:.1f} GB free")
+            st.caption(f"Disk: {disk_used:.1f}/{disk_total:.1f} GB ({disk_pct:.0f}% used · {disk_free:.1f} GB free)")
         if not storage_admission.get("allowed", True):
             st.warning(f"Storage protection is active: {storage_admission.get('reason', 'storage status unavailable')}")
         return
+
     snapshot = system_snapshot()
     queue = queue_snapshot()
     queued_count = sum(item["status"] == "queued" for item in queue["jobs"])
@@ -2522,8 +2649,7 @@ def sidebar_monitor_fragment() -> None:
     stopping_count = sum(item["status"] == "cancel_requested" for item in queue["jobs"])
     dispatch_hold = queue.get("dispatch_hold")
 
-    st.markdown("## :material/monitoring: Monitor")
-    st.caption("Live server and queue status")
+    st.markdown("### :material/monitoring: Monitor")
     memory = snapshot["memory"]
     disk = snapshot["disk"]
     gpu_rows = snapshot["gpus"]
@@ -2536,106 +2662,70 @@ def sidebar_monitor_fragment() -> None:
     render_queue_status_card(queue_state, queued_count, running_count, stopping_count)
     if dispatch_hold and queued_count:
         st.warning(f"Queue dispatch paused by storage protection: {dispatch_hold.get('reason', 'storage limit reached')}")
-    
-    # --- CPU Util & GPU Util ---
-    load_cols = st.columns(2)
+
+    # CPU
     cpu_util = snapshot.get("cpu_util_pct")
     cpu_history = append_monitor_history("cpu_util_pct", cpu_util)
-    with load_cols[0]:
-        render_resource_card(
-            "CPU Util",
-            "-" if cpu_util is None else f"{cpu_util:.0f}%",
-            "host CPU occupancy (0-100%)",
-            cpu_history,
-            color="#0F766E",
-            chart_min=0,
-            chart_max=100,
-        )
-    
+    cpu_val = "-" if cpu_util is None else f"{cpu_util:.0f}%"
+    cpu_load_val = snapshot.get("cpu_load")
+    cpu_sub = f"load {cpu_load_val:.2f}" if isinstance(cpu_load_val, (int, float)) else "host CPU"
+
+    # GPU
     if gpu_rows:
         gpu = gpu_rows[0]
         gpu_load = gpu.get("util_pct", None)
-        if isinstance(gpu_load, (int, float)):
-            gpu_text = f"{gpu_load:.0f}%"
-        elif gpu_load is not None:
-            gpu_text = str(gpu_load)
-        else:
-            gpu_text = "N/A"
+        gpu_val = f"{gpu_load:.0f}%" if isinstance(gpu_load, (int, float)) else (str(gpu_load) if gpu_load is not None else "N/A")
+        temp_c = gpu.get("temp_c")
+        gpu_sub = f"{temp_c:.0f}°C" if isinstance(temp_c, (int, float)) else str(gpu.get("name") or "GPU")
     else:
         gpu_load = None
-        gpu_text = "-"
+        gpu_val = "-"
+        gpu_sub = "no GPU"
     gpu_history = append_monitor_history("gpu_util_pct", gpu_load)
-    with load_cols[1]:
-        render_resource_card(
-            "GPU Util",
-            gpu_text,
-            "primary accelerator occupancy (0-100%)",
-            gpu_history,
-            color="#2563EB",
-            chart_min=0,
-            chart_max=100,
-        )
 
-    # --- Memory ---
+    # RAM
     mem_history = append_monitor_history("memory_used_pct", memory["used_pct"])
-    render_resource_card(
-        "Memory",
-        "-" if memory["used_gb"] is None else f"{memory['used_gb']:.1f}/{memory['total_gb']:.1f} GB",
-        "-" if memory["used_pct"] is None else f"{memory['used_pct']:.0f}% used (0-100%)",
-        mem_history,
-        color="#F59E0B",
-        chart_min=0,
-        chart_max=100,
-    )
-    
-    # --- GPU Memory ---
+    mem_val = "-" if memory["used_gb"] is None else f"{memory['used_gb']:.0f}/{memory['total_gb']:.0f}G"
+    mem_sub = "-" if memory["used_pct"] is None else f"{memory['used_pct']:.0f}% used"
+
+    # VRAM
     if gpu_rows:
         gpu = gpu_rows[0]
         mem_used = gpu.get("mem_used_mb", None)
         mem_total = gpu.get("mem_total_mb", None)
-        
         if isinstance(mem_used, (int, float)) and isinstance(mem_total, (int, float)):
-            gpu_mem_text = f"{mem_used/1024:.1f}/{mem_total/1024:.1f} GB"
-            gpu_mem_sub = f"{(mem_used / mem_total * 100.0):.0f}% used" if mem_total else "-"
-        elif mem_used is not None and mem_total is not None:
-            gpu_mem_text = f"{mem_used} / {mem_total}"
-            gpu_mem_sub = "accelerator memory"
+            vram_val = f"{mem_used/1024:.1f}/{mem_total/1024:.0f}G"
+            vram_pct = (mem_used / mem_total * 100.0) if mem_total else None
+            vram_sub = f"{vram_pct:.0f}% used" if vram_pct is not None else "-"
         else:
-            gpu_mem_text = "N/A"
-            gpu_mem_sub = "accelerator memory"
-        gpu_mem_pct = (mem_used / mem_total * 100.0) if isinstance(mem_used, (int, float)) and isinstance(mem_total, (int, float)) and mem_total else None
-        gpu_mem_history = append_monitor_history("gpu_mem_pct", gpu_mem_pct)
-        render_resource_card(
-            "GPU memory",
-            gpu_mem_text,
-            f"{gpu_mem_sub} (0-100%)" if gpu_mem_sub.endswith("% used") else gpu_mem_sub,
-            gpu_mem_history,
-            color="#7C3AED",
-            chart_min=0,
-            chart_max=100,
-        )
+            vram_val = f"{mem_used}/{mem_total}" if mem_used is not None and mem_total is not None else "N/A"
+            vram_pct = None
+            vram_sub = "VRAM"
+        vram_history = append_monitor_history("gpu_mem_pct", vram_pct)
     else:
-        render_resource_card(
-            "GPU memory",
-            "-",
-            "No GPU metrics detected",
-            None,
-            color="#7C3AED",
-        )
+        vram_val = "-"
+        vram_sub = "no GPU"
+        vram_history = None
 
-    # --- Disk ---
-    # Disk capacity changes slowly compared with CPU/RAM/GPU metrics, so keep
-    # it as a compact status line rather than a time-series resource card.
+    # Render all 4 compact sparkline tiles in ONE lightweight st.html DOM block
+    grid_html = (
+        '<div class="mon-grid">'
+        + _compact_monitor_card_html("CPU", cpu_val, cpu_sub, cpu_history, color="#0f766e")
+        + _compact_monitor_card_html("GPU", gpu_val, gpu_sub, gpu_history, color="#2563eb")
+        + _compact_monitor_card_html("RAM", mem_val, mem_sub, mem_history, color="#d97706")
+        + _compact_monitor_card_html("VRAM", vram_val, vram_sub, vram_history, color="#7c3aed")
+        + "</div>"
+    )
+    st.html(grid_html)
+
+    # Compact Disk line
     storage_admission = snapshot.get("storage_admission", {})
     disk_used = disk.get("used_gb")
     disk_total = disk.get("total_gb")
     disk_free = disk.get("free_gb")
     disk_pct = disk.get("used_pct")
     if all(isinstance(value, (int, float)) for value in (disk_used, disk_total, disk_free, disk_pct)):
-        st.caption(
-            f"Disk: {disk_used:.1f}/{disk_total:.1f} GB | "
-            f"{disk_pct:.0f}% used | {disk_free:.1f} GB free"
-        )
+        st.caption(f"Disk: {disk_used:.1f}/{disk_total:.1f} GB ({disk_pct:.0f}% · {disk_free:.1f} GB free)")
     else:
         st.caption("Disk: Storage usage unavailable")
 
@@ -2647,14 +2737,15 @@ def sidebar_monitor_fragment() -> None:
 
     with st.expander("GPU details", expanded=False):
         if gpu_rows:
-            st.dataframe(pd.DataFrame(gpu_rows), hide_index=True, height=180)
+            alt_kw = {"alt": "GPU utilization, memory, and temperature details."} if _supports_st_param(st.dataframe, "alt") else {}
+            st.dataframe(pd.DataFrame(gpu_rows), hide_index=True, height=150, **alt_kw)
         else:
             st.caption(t('No GPU metrics were detected in this environment.'))
 
     with st.expander("Worker log", expanded=False):
         log_text = tail_text(WORKER_LOG_FILE, max_lines=80) or "No worker log yet."
         log_text = format_worker_log_time(log_text)
-        render_log_viewer(log_text, key="monitor_worker_log", height=200)
+        render_log_viewer(log_text, key="monitor_worker_log", height=170)
 
 
 def _render_job_row_card(
@@ -3383,370 +3474,420 @@ def render_job_submission(session: dict) -> None:
     if path_reset_applied or not path_was_initialized:
         sync_submit_default_trackers(session_id, str(path_defaults["preset"]))
 
-    st.markdown("## :material/add_circle: Path / TS")
     if path_reset_applied:
         st.success(t('Restored the session default settings.'))
-    
-    st.markdown(t('#### Preset and input source'))
-    selector_cols = st.columns([1, 1.2])
+
     workflow_key = f"{session_id}_preset"
     source_key = f"{session_id}_source_mode"
-    
-    with selector_cols[0]:
-        preset = st.selectbox(
-            "Preset", list(WORKFLOW_LABELS), key=workflow_key,
-            on_change=guard_change, args=(session_id, workflow_key, st.session_state[workflow_key]),
-            format_func=lambda value: WORKFLOW_DISPLAY_LABELS.get(value, value),
-        )
-        if st.session_state.get(f"{session_id}_followup"):
-            st.caption(t("Check the selected steps below."))
-        else:
-            st.caption(t(WORKFLOW_LABELS[preset]["help"]))
-        
-    mode = WORKFLOW_LABELS[preset]["input_mode"]
-    sync_workflow_dependent_state(session_id, preset)
-    source_options = [t('Upload new files')]
-    if mode != "single_input_with_result":
-        source_options.append(t("Paste XYZ"))
-    draft = st.session_state.get(f"{session_id}_followup")
-    if draft and not draft["cat"]:
-        source_options.append(t("Follow-up"))
-    else:
-        draft = None
-    if mode == "reactant_product" and sample_cases:
-        source_options.append(t('Use built-in sample'))
-    elif mode != "reactant_product" and existing_inputs:
-        source_options.append(t('Use existing session file'))
-        
-    current_source = st.session_state.get(source_key)
-    if current_source not in source_options:
-        st.session_state[source_key] = source_options[0]
-        
-    with selector_cols[1]:
-        if hasattr(st, "segmented_control"):
-            source_mode = st.segmented_control("input source", source_options, key=source_key, on_change=guard_change, args=(session_id, source_key, st.session_state[source_key]))
-        else:
-            source_mode = st.radio("input source", source_options, key=source_key, horizontal=True, on_change=guard_change, args=(session_id, source_key, st.session_state[source_key]))
-
-    sync_workflow_step_state(session_id, preset, mode)
-    step_keys = {name: workflow_step_key(session_id, name) for name in WORKFLOW_STEP_FIELDS}
+    path_prefix = f"{session_id}_path"
+    refine_input_key = f"{session_id}_refine_input_on"
+    pick_optpoints_key = f"{session_id}_pick_optpoints"
+    save_fig_key = f"{session_id}_savefig"
+    st.session_state.setdefault(f"{path_prefix}_init_path_method", "DMF")
 
     reactant_file = product_file = input_file = result_file = None
     sample_case = None
     existing_input = existing_result = None
-    path_prefix = f"{session_id}_path"
-    refine_input_key = f"{session_id}_refine_input_on"
 
-    if source_mode != t("Follow-up"):
-        draft = None
-    if source_mode == t("Follow-up"):
-        draft, inputs = show_snapshot(draft)
-        if mode == "reactant_product":
-            reactant_file = inputs[0] if len(inputs) >= 1 else None
-            product_file = inputs[1] if len(inputs) >= 2 else None
-        else:
-            input_file = inputs[0] if inputs else None
-    elif source_mode == t("Paste XYZ"):
-        st.caption(t("Include the atom count and a comment line (which may be empty)."))
-        if mode == "reactant_product":
-            cols = st.columns(2)
-            with cols[0]:
-                reactant_file = xyz_input(session_id, "reactant.xyz")
-            with cols[1]:
-                product_file = xyz_input(session_id, "product.xyz", disabled=st.session_state.get(f"{path_prefix}_init_path_method") == "SCAN")
-        else:
-            input_file = xyz_input(session_id, "input.xyz")
-    elif source_mode != t('Upload new files'):
-        st.markdown("**1. Input files (Select existing)**")
+    # Top row: 1. Preset & Steps (left) | 2. Input files (right)
+    # Bottom row: Module Settings (left) | 3. Method Settings + Parameters/Output Form (right)
+    top_left, top_right = st.columns([1.0, 1.12], gap="medium")
+    bottom_left, bottom_right = st.columns([1.0, 1.12], gap="medium")
+
+    # ======================== TOP LEFT: 1. Preset & Steps ========================
+    with top_left:
         with st.container(border=True):
-            if mode == "reactant_product":
-                sample_case = st.selectbox("Sample case", sample_cases, key=f"{session_id}_sample")
-                if sample_case:
-                    ref_path = SAMPLE_INPUT_ROOT / sample_case / "sample_reference.json"
-                    if ref_path.exists():
-                        ref_data = json.loads(ref_path.read_text(encoding="utf-8"))
-                        label = ref_data.get("display_name") or ref_data.get("reaction_label") or sample_case
-                        
-                        with st.expander(f"Sample info: {label}", expanded=True, icon=":material/info:"):
-                            if ref_data.get("description"):
-                                st.write(ref_data["description"])
+            st.markdown("**1. Preset & Steps**")
+            preset = st.selectbox(
+                "Preset", list(WORKFLOW_LABELS), key=workflow_key,
+                on_change=guard_change, args=(session_id, workflow_key, st.session_state[workflow_key]),
+                format_func=lambda value: WORKFLOW_DISPLAY_LABELS.get(value, value),
+            )
+            mode = WORKFLOW_LABELS[preset]["input_mode"]
+            sync_workflow_dependent_state(session_id, preset)
 
-                            status_bits = []
-                            if ref_data.get("curation_status"):
-                                status_bits.append(f"Curation: `{ref_data['curation_status']}`")
-                            if ref_data.get("reference_value_status"):
-                                status_bits.append(f"Reference: `{ref_data['reference_value_status']}`")
-                            if status_bits:
-                                st.caption(" | ".join(status_bits))
-                            
+            if st.session_state.get(f"{session_id}_followup"):
+                st.caption(t("Check the selected steps below."))
+            else:
+                st.caption(t(WORKFLOW_LABELS[preset]["help"]))
+
+            sync_workflow_step_state(session_id, preset, mode)
+            step_keys = {name: workflow_step_key(session_id, name) for name in WORKFLOW_STEP_FIELDS}
+
+            if preset == "Figure refresh only":
+                do_path = do_ts = do_irc = do_vib = do_refine = False
+                st.info(
+                    t('Figure refresh only redraws plots from an existing trajectory and CSV. Calculation stages are not run.'),
+                    icon=":material/info:",
+                )
+            else:
+                step_cols = st.columns(5)
+                do_path = step_cols[0].checkbox(
+                    WORKFLOW_STEP_FIELDS["initial_path"],
+                    key=step_keys["initial_path"],
+                    disabled=mode != "reactant_product",
+                )
+                do_ts = step_cols[1].checkbox(
+                    WORKFLOW_STEP_FIELDS["ts_opt"],
+                    key=step_keys["ts_opt"],
+                )
+                do_irc = step_cols[2].checkbox(
+                    WORKFLOW_STEP_FIELDS["irc"],
+                    key=step_keys["irc"],
+                )
+                do_vib = step_cols[3].checkbox(
+                    WORKFLOW_STEP_FIELDS["vib"],
+                    key=step_keys["vib"],
+                )
+                do_refine = step_cols[4].checkbox(
+                    WORKFLOW_STEP_FIELDS["refine"],
+                    key=step_keys["refine"],
+                )
+                if mode != "reactant_product":
+                    do_path = False
+
+            current_init_method = str(st.session_state.get(f"{path_prefix}_init_path_method", "DMF")).upper()
+            if refine_input_key not in st.session_state:
+                st.session_state[refine_input_key] = mode == "reactant_product" and current_init_method != "SCAN"
+            refine_input_applicable = (
+                mode == "reactant_product"
+                and bool(do_path)
+                and current_init_method in {"DMF", "NEB"}
+            )
+            if not refine_input_applicable:
+                st.session_state[refine_input_key] = False
+
+            opt_step_cols = st.columns(2)
+            refine_input_on = opt_step_cols[0].checkbox(
+                t('Optimize initial structures'),
+                key=refine_input_key,
+                disabled=not refine_input_applicable,
+            )
+            pick_optpoints_on = opt_step_cols[1].checkbox(
+                t('Extract optimized points (optpoints)'),
+                key=pick_optpoints_key,
+                **widget_default_kwargs(pick_optpoints_key, value=True),
+            )
+
+            from_ts = False
+            if mode == "single_input":
+                from_ts = st.checkbox(
+                    t("Allow IRC without TS optimization for one supplied TS"),
+                    key=f"{session_id}_from_ts",
+                    **widget_default_kwargs(f"{session_id}_from_ts", value=False),
+                )
+
+    # ======================== TOP RIGHT: 2. Input files ========================
+    with top_right:
+        source_options = [t('Upload new files')]
+        if mode != "single_input_with_result":
+            source_options.append(t("Paste XYZ"))
+        draft = st.session_state.get(f"{session_id}_followup")
+        if draft and not draft["cat"]:
+            source_options.append(t("Follow-up"))
+        else:
+            draft = None
+        if mode == "reactant_product" and sample_cases:
+            source_options.append(t('Use built-in sample'))
+        elif mode != "reactant_product" and existing_inputs:
+            source_options.append(t('Use existing session file'))
+
+        current_source = st.session_state.get(source_key)
+        if current_source not in source_options:
+            st.session_state[source_key] = source_options[0]
+
+        with st.container(border=True):
+            st.markdown("**2. Input files**")
+            if hasattr(st, "segmented_control"):
+                source_mode = st.segmented_control(
+                    "Input source",
+                    source_options,
+                    key=source_key,
+                    label_visibility="collapsed",
+                    on_change=guard_change,
+                    args=(session_id, source_key, st.session_state[source_key]),
+                )
+            else:
+                source_mode = st.radio(
+                    "Input source",
+                    source_options,
+                    key=source_key,
+                    horizontal=True,
+                    label_visibility="collapsed",
+                    on_change=guard_change,
+                    args=(session_id, source_key, st.session_state[source_key]),
+                )
+
+            if source_mode != t("Follow-up"):
+                draft = None
+
+            if source_mode == t("Follow-up"):
+                draft, inputs = show_snapshot(draft)
+                if mode == "reactant_product":
+                    reactant_file = inputs[0] if len(inputs) >= 1 else None
+                    product_file = inputs[1] if len(inputs) >= 2 else None
+                else:
+                    input_file = inputs[0] if inputs else None
+            elif source_mode == t("Paste XYZ"):
+                st.caption(t("Include the atom count and a comment line (which may be empty)."))
+                if mode == "reactant_product":
+                    cols = st.columns(2)
+                    with cols[0]:
+                        reactant_file = xyz_input(session_id, "reactant.xyz")
+                    with cols[1]:
+                        product_file = xyz_input(
+                            session_id,
+                            "product.xyz",
+                            disabled=current_init_method == "SCAN",
+                        )
+                else:
+                    input_file = xyz_input(session_id, "input.xyz")
+            elif source_mode == t('Upload new files'):
+                if mode == "reactant_product":
+                    is_scan = current_init_method == "SCAN"
+                    cols = st.columns(2)
+                    reactant_file = cols[0].file_uploader("Reactant XYZ (Initial XYZ)", type=["xyz"], key=f"{session_id}_reactant")
+                    product_file = cols[1].file_uploader("Product XYZ", type=["xyz"], key=f"{session_id}_product", disabled=is_scan)
+                elif mode == "single_input":
+                    input_file = st.file_uploader(t('Input `.traj` or `.xyz`'), type=["traj", "xyz"], key=f"{session_id}_input")
+                else:
+                    st.caption(t('Figure refresh requires both a trajectory file and the CSV to redraw.'))
+                    cols = st.columns(2)
+                    input_file = cols[0].file_uploader(t('Input `.traj` or `.xyz`'), type=["traj", "xyz"], key=f"{session_id}_fig_input")
+                    result_file = cols[1].file_uploader(t('Existing result CSV'), type=["csv"], key=f"{session_id}_fig_csv")
+            else:
+                if mode == "reactant_product":
+                    sample_case = st.selectbox("Sample case", sample_cases, key=f"{session_id}_sample")
+                    if sample_case:
+                        ref_path = SAMPLE_INPUT_ROOT / sample_case / "sample_reference.json"
+                        if ref_path.exists():
+                            ref_data = json.loads(ref_path.read_text(encoding="utf-8"))
+                            label = ref_data.get("display_name") or ref_data.get("reaction_label") or sample_case
                             ref_bits = []
                             if "formula" in ref_data:
-                                ref_bits.append(f"Formula: `{ref_data['formula']}`")
+                                ref_bits.append(f"`{ref_data['formula']}`")
                             if "charge" in ref_data:
-                                ref_bits.append(f"Charge: `{ref_data['charge']}`")
+                                ref_bits.append(f"Q={ref_data['charge']}")
                             if "multiplicity" in ref_data:
-                                ref_bits.append(f"Multiplicity: `{ref_data['multiplicity']}`")
+                                ref_bits.append(f"M={ref_data['multiplicity']}")
                             if "difficulty" in ref_data:
-                                ref_bits.append(f"Difficulty: `{ref_data['difficulty']}`")
+                                ref_bits.append(str(ref_data["difficulty"]))
                             if "recommended_initial_path_methods" in ref_data:
-                                methods = ", ".join(ref_data["recommended_initial_path_methods"])
-                                ref_bits.append(f"Recommended path: `{methods}`")
-                            
+                                ref_bits.append("/".join(ref_data["recommended_initial_path_methods"]))
                             if ref_bits:
-                                st.markdown(f"**Input references:** {' | '.join(ref_bits)}")
+                                st.caption(" · ".join(ref_bits) + (f" — {ref_data['ui_note']}" if ref_data.get("ui_note") else ""))
 
-                            if ref_data.get("recommended_use"):
-                                st.caption(ref_data["recommended_use"])
-
-                            if ref_data.get("ui_note"):
-                                st.info(ref_data["ui_note"])
-
-                            suggested_scan = ref_data.get("suggested_scan") or {}
-                            indices_1_based = suggested_scan.get("atom_indices_1_based")
-                            if indices_1_based:
-                                indices_0_based = [int(index) - 1 for index in indices_1_based]
-                                coordinate = suggested_scan.get("coordinate", "scan")
-                                st.caption(
-                                    "Suggested SCAN: "
-                                    f"`{coordinate}` with atom indices "
-                                    f"`{','.join(map(str, indices_0_based))}` "
-                                    "(0-based; converted from JSON 1-based indices)."
-                                )
-                            
-                            if "notes" in ref_data:
-                                for note in ref_data["notes"]:
-                                    st.write(f"- {note}")
-                            
-                            if ref_data.get("reference_values"):
-                                df_ref = pd.DataFrame(ref_data["reference_values"])
-                                cols_to_show = [c for c in ["quantity", "value", "unit", "method"] if c in df_ref.columns]
-                                st.dataframe(df_ref[cols_to_show], hide_index=True)
-
-            elif mode == "single_input":
-                labels = [f"{path.relative_to(session_dir(session_id))} ({file_size_label(path)})" for path in existing_inputs]
-                if labels:
-                    existing_choice = st.selectbox(t('Use existing session file'), labels, key=f"{session_id}_existing")
-                    existing_input = existing_inputs[labels.index(existing_choice)]
+                            with st.expander(f"Sample details: {label}", expanded=False, icon=":material/info:"):
+                                if ref_data.get("description"):
+                                    st.write(ref_data["description"])
+                                status_bits = []
+                                if ref_data.get("curation_status"):
+                                    status_bits.append(f"Curation: `{ref_data['curation_status']}`")
+                                if ref_data.get("reference_value_status"):
+                                    status_bits.append(f"Reference: `{ref_data['reference_value_status']}`")
+                                if status_bits:
+                                    st.caption(" | ".join(status_bits))
+                                if ref_data.get("recommended_use"):
+                                    st.caption(ref_data["recommended_use"])
+                                suggested_scan = ref_data.get("suggested_scan") or {}
+                                indices_1_based = suggested_scan.get("atom_indices_1_based")
+                                if indices_1_based:
+                                    indices_0_based = [int(index) - 1 for index in indices_1_based]
+                                    coordinate = suggested_scan.get("coordinate", "scan")
+                                    st.caption(
+                                        "Suggested SCAN: "
+                                        f"`{coordinate}` with atom indices "
+                                        f"`{','.join(map(str, indices_0_based))}` "
+                                        "(0-based; converted from JSON 1-based indices)."
+                                    )
+                                if "notes" in ref_data:
+                                    for note in ref_data["notes"]:
+                                        st.write(f"- {note}")
+                                if ref_data.get("reference_values"):
+                                    df_ref = pd.DataFrame(ref_data["reference_values"])
+                                    cols_to_show = [c for c in ["quantity", "value", "unit", "method"] if c in df_ref.columns]
+                                    st.dataframe(df_ref[cols_to_show], hide_index=True)
+                elif mode == "single_input":
+                    labels = [f"{path.relative_to(session_dir(session_id))} ({file_size_label(path)})" for path in existing_inputs]
+                    if labels:
+                        existing_choice = st.selectbox(t('Use existing session file'), labels, key=f"{session_id}_existing")
+                        existing_input = existing_inputs[labels.index(existing_choice)]
+                    else:
+                        st.caption(t('This session does not have any existing `.traj` or `.xyz` files yet.'))
                 else:
-                    st.caption(t('This session does not have any existing `.traj` or `.xyz` files yet.'))
+                    st.caption(t('Figure refresh requires both a trajectory file and the CSV to redraw.'))
+                    cols = st.columns(2)
+                    input_labels = [f"{path.relative_to(session_dir(session_id))} ({file_size_label(path)})" for path in existing_inputs]
+                    result_labels = [f"{path.relative_to(session_dir(session_id))} ({file_size_label(path)})" for path in existing_result_files]
+                    if input_labels:
+                        existing_input_choice = cols[0].selectbox(t('Existing trajectory / XYZ'), input_labels, key=f"{session_id}_fig_existing_input")
+                        existing_input = existing_inputs[input_labels.index(existing_input_choice)]
+                    else:
+                        cols[0].caption(t('This session does not have any existing `.traj` or `.xyz` files yet.'))
+                    if result_labels:
+                        existing_result_choice = cols[1].selectbox(t('Existing result CSV'), result_labels, key=f"{session_id}_fig_existing_csv")
+                        existing_result = existing_result_files[result_labels.index(existing_result_choice)]
+                    else:
+                        cols[1].caption(t('This session does not have any existing `.csv` files yet.'))
 
-            else:
-                st.caption(t('Figure refresh requires both a trajectory file and the CSV to redraw.'))
-                cols = st.columns(2)
-                input_labels = [f"{path.relative_to(session_dir(session_id))} ({file_size_label(path)})" for path in existing_inputs]
-                result_labels = [f"{path.relative_to(session_dir(session_id))} ({file_size_label(path)})" for path in existing_result_files]
-                if input_labels:
-                    existing_input_choice = cols[0].selectbox(t('Existing trajectory / XYZ'), input_labels, key=f"{session_id}_fig_existing_input")
-                    existing_input = existing_inputs[input_labels.index(existing_input_choice)]
-                else:
-                    cols[0].caption(t('This session does not have any existing `.traj` or `.xyz` files yet.'))
-                if result_labels:
-                    existing_result_choice = cols[1].selectbox(t('Existing result CSV'), result_labels, key=f"{session_id}_fig_existing_csv")
-                    existing_result = existing_result_files[result_labels.index(existing_result_choice)]
-                else:
-                    cols[1].caption(t('This session does not have any existing `.csv` files yet.'))
-
-    if source_mode == t('Upload new files'):
-        st.markdown("**1. Input files (Upload)**")
+    # ======================== BOTTOM LEFT: Module Settings (Initial path + Optimization/IRC) ========================
+    with bottom_left:
         with st.container(border=True):
+            st.markdown(t("**Module Settings**"))
+            init_path_method = render_initial_path_live_controls(
+                path_prefix, refine_input_key=refine_input_key
+            )
+            mf_scan_requested = (
+                init_path_method == "SCAN"
+                and bool(st.session_state.get(f"{path_prefix}_scan_mf_on", False))
+            )
+
+            preview_scan_indices: list[int] = []
+            preview_scan_error: str | None = None
             if mode == "reactant_product":
-                is_scan = st.session_state.get(f"{path_prefix}_init_path_method") == "SCAN"
-                cols = st.columns(2)
-                reactant_file = cols[0].file_uploader("Reactant XYZ (Initial XYZ)", type=["xyz"], key=f"{session_id}_reactant")
-                product_file = cols[1].file_uploader("Product XYZ", type=["xyz"], key=f"{session_id}_product", disabled=is_scan)
-            elif mode == "single_input":
-                input_file = st.file_uploader(t('Input `.traj` or `.xyz`'), type=["traj", "xyz"], key=f"{session_id}_input")
-            else:
-                st.caption(t('Figure refresh requires both a trajectory file and the CSV to redraw.'))
-                cols = st.columns(2)
-                input_file = cols[0].file_uploader(t('Input `.traj` or `.xyz`'), type=["traj", "xyz"], key=f"{session_id}_fig_input")
-                result_file = cols[1].file_uploader(t('Existing result CSV'), type=["csv"], key=f"{session_id}_fig_csv")
+                try:
+                    preview_scan_indices = parse_int_list(str(st.session_state.get(f"{path_prefix}_scan_indices_text", "0,1")))
+                except ValueError:
+                    preview_scan_error = t('SCAN indices could not be read as an integer list.')
+            preview_scan_value, source_scan_error = current_scan_coordinate_from_source(
+                source_mode=str(source_mode),
+                mode=str(mode),
+                sample_case=sample_case,
+                reactant_file=reactant_file,
+                scan_type=str(st.session_state.get(f"{path_prefix}_scan_type", "bond")),
+                scan_indices=preview_scan_indices,
+            )
+            initial_path_values = render_initial_path_selected_settings(
+                path_prefix,
+                init_path_method,
+                current_scan_value=preview_scan_value,
+                current_scan_error=preview_scan_error or source_scan_error,
+                inline=True,
+            )
+            st.divider()
+            module_settings = render_module_settings(
+                path_prefix,
+                include_initial_path_method=True,
+                inline=True,
+                include_refine_method=False,
+            )
+            module_settings.update(initial_path_values)
+            mf_scan_active = (
+                str(module_settings["init_path_method"]).upper() == "SCAN"
+                and bool(module_settings.get("scan_mf_on", False))
+            )
 
     if mode == "reactant_product" and st.session_state.get(f"{path_prefix}_init_path_method") == "SCAN":
         product_file = None
         if draft:
             draft = {**draft, "sources": draft["sources"][:1]}
-    st.markdown("**2. Method Settings**")
-    with st.container(border=True):
-        live_cols = st.columns([1, 2.4])
-        with live_cols[0]:
-            init_path_method = render_initial_path_live_controls(path_prefix, refine_input_key=refine_input_key)
-        mf_scan_requested = (
-            init_path_method == "SCAN"
-            and bool(st.session_state.get(f"{path_prefix}_scan_mf_on", False))
-        )
-        with live_cols[1]:
+
+    # ======================== BOTTOM RIGHT: 3. Method Settings + Parameters/Output Form ========================
+    with bottom_right:
+        with st.container(border=True):
+            st.markdown("**3. Method Settings**")
             method, orbmol_version, alpb_solvent, tblite_enabled = render_method_live_controls(
                 session_id,
                 mf_scan_on=mf_scan_requested,
+                bordered=False,
             )
 
-        additional_methods = []
-        extra_orbmol_version, extra_tauri_size, extra_upet_size = "v2", "l", "s"
-        if mode == "reactant_product" and not mf_scan_requested and method in MLIP_METHODS:
-            extra_key = f"{session_id}_additional_primary_{method}"
-            additional_methods = st.multiselect(
-                "Additional Primary methods (independent jobs)",
-                [m for m in MLIP_METHODS if m != method], key=extra_key,
-                help="Same structures and workflow settings; a separate queue job for each selected method. Additional methods are vacuum-only.")
-            if additional_methods:
-                variant_cols = st.columns(len(additional_methods))
-                for col, extra in zip(variant_cols, additional_methods):
-                    if extra == "orbmol":
-                        extra_orbmol_version = col.selectbox("Additional OrbMol version", ORBMOL_VERSION_OPTIONS, key=f"{session_id}_extra_orbmol_version")
-                    elif extra == "so3lr-tauri":
-                        extra_tauri_size = col.selectbox("Additional Tauri size", list(TAURI_SIZES), index=2, key=f"{session_id}_extra_tauri_size", format_func=str.upper)
-                    elif extra == "upet-omol":
-                        extra_upet_size = col.selectbox("Additional PET-OMol size", list(UPET_SIZES), key=f"{session_id}_extra_upet_size", format_func=str.upper)
-                    elif extra == "hyff-mol-pro":
-                        col.caption(t("HyFF-Mol-Pro v1.5 · vacuum · FP32"))
-                st.caption(f"{1 + len(additional_methods)} independent Primary jobs. In container mode, each job can include DFT refinement and a reserved cross-backend evaluation.")
-
-        preview_scan_indices: list[int] = []
-        preview_scan_error: str | None = None
-        if mode == "reactant_product":
-            try:
-                preview_scan_indices = parse_int_list(str(st.session_state.get(f"{path_prefix}_scan_indices_text", "0,1")))
-            except ValueError:
-                preview_scan_error = t('SCAN indices could not be read as an integer list.')
-        preview_scan_value, source_scan_error = current_scan_coordinate_from_source(
-            source_mode=str(source_mode),
-            mode=str(mode),
-            sample_case=sample_case,
-            reactant_file=reactant_file,
-            scan_type=str(st.session_state.get(f"{path_prefix}_scan_type", "bond")),
-            scan_indices=preview_scan_indices,
-        )
-        render_initial_path_selected_settings(
-            path_prefix,
-            init_path_method,
-            current_scan_value=preview_scan_value,
-            current_scan_error=preview_scan_error or source_scan_error,
-        )
-        module_settings = render_module_settings(path_prefix, include_initial_path_method=True)
-        mf_scan_active = (
-            str(module_settings["init_path_method"]).upper() == "SCAN"
-            and bool(module_settings.get("scan_mf_on", False))
-        )
-
-    with st.form(f"new_job_{session_id}", border=True):
-        
-        st.markdown("**3. Steps**")
-        if preset == "Figure refresh only":
-            do_path = do_ts = do_irc = do_vib = do_refine = False
-            st.info(t('Figure refresh only redraws plots from an existing trajectory and CSV. Calculation stages are not run.'), icon=":material/info:")
-        else:
-            step_cols = st.columns(5)
-
-            do_path = step_cols[0].checkbox(
-                WORKFLOW_STEP_FIELDS["initial_path"],
-                key=step_keys["initial_path"],
-                disabled=mode != "reactant_product",
-            )
-            do_ts = step_cols[1].checkbox(
-                WORKFLOW_STEP_FIELDS["ts_opt"],
-                key=step_keys["ts_opt"],
-            )
-            do_irc = step_cols[2].checkbox(
-                WORKFLOW_STEP_FIELDS["irc"],
-                key=step_keys["irc"],
-            )
-            do_vib = step_cols[3].checkbox(
-                WORKFLOW_STEP_FIELDS["vib"],
-                key=step_keys["vib"],
-            )
-            do_refine = step_cols[4].checkbox(
-                WORKFLOW_STEP_FIELDS["refine"],
-                key=step_keys["refine"],
-            )
-            if mode != "reactant_product":
-                do_path = False
-        from_ts = False
-        if mode == "single_input":
-            from_ts = st.checkbox(t("Allow IRC without TS optimization for one supplied TS"),
-                                  key=f"{session_id}_from_ts",
-                                  **widget_default_kwargs(f"{session_id}_from_ts", value=False))
-
-        st.markdown("**4. Calculation Parameters**")
-        with st.container(border=True):
-            param_cols = st.columns([1, 1.2, 1.2])
-            with param_cols[0]:
-                charge_key = f"{session_id}_charge"
-                mult_key = f"{session_id}_mult"
-                temp_key = f"{session_id}_temp"
-                charge = st.number_input("Charge", step=1, key=charge_key, **widget_default_kwargs(charge_key, value=0))
-                mult = st.number_input("Multiplicity", min_value=1, step=1, key=mult_key, **widget_default_kwargs(mult_key, value=1))
-                temp = st.number_input("Temperature [K]", key=temp_key, **widget_default_kwargs(temp_key, value=298.15))
-            with param_cols[1]:
-                tblite_method = st.selectbox("TBLITE method", ["hybrid", "GFN2-xTB", "GFN1-xTB"], key=f"{session_id}_tblite", disabled=not tblite_enabled)
-            with param_cols[2]:
-                tblite_accuracy_key = f"{session_id}_tblite_accuracy"
-                tblite_accuracy = st.number_input(
+            # TBLite settings live inside 3. Method Settings when ALPB is active
+            tblite_key = f"{session_id}_tblite"
+            tblite_accuracy_key = f"{session_id}_tblite_accuracy"
+            if tblite_enabled:
+                tb_cols = st.columns(2, vertical_alignment="bottom")
+                tblite_method = tb_cols[0].selectbox("TBLITE method", ["hybrid", "GFN2-xTB", "GFN1-xTB"], key=tblite_key)
+                tblite_accuracy = tb_cols[1].number_input(
                     "TBLITE accuracy",
                     min_value=0.0001,
                     step=0.001,
                     format="%.4f",
                     key=tblite_accuracy_key,
-                    disabled=not tblite_enabled,
                     **widget_default_kwargs(tblite_accuracy_key, value=DEFAULT_TBLITE_ACCURACY),
                 )
-        st.markdown("**5. Output Settings**")
-        output_cols = st.columns([1, 2.4])
-        with output_cols[0]:
-            result_key = f"{session_id}_res"
-            result_name = Path(st.text_input("result CSV name", key=result_key, **widget_default_kwargs(result_key, value="result.csv"))).name
-        with output_cols[1]:
-            note = st.text_input("job note", key=f"{session_id}_note")
-        population_settings = render_population_output_settings(session_id)
-        tauri_prefix = session_id
-        tauri_size = str(st.session_state.get(f"{tauri_prefix}_tauri_size", DEFAULT_TAURI_SIZE))
-        upet_size = str(st.session_state.get(f"{tauri_prefix}_upet_size", DEFAULT_UPET_SIZE))
-        aux_key = f"{tauri_prefix}_tauri_export_aux"
-        tauri_export_aux = st.checkbox(t("Export Tauri observables (selected trajectories, extxyz + CSV)"),
-            key=aux_key, disabled=method != "so3lr-tauri" and "so3lr-tauri" not in additional_methods, **widget_default_kwargs(aux_key, value=True))
+            else:
+                tblite_method = str(st.session_state.get(tblite_key, "hybrid"))
+                tblite_accuracy = float(st.session_state.get(tblite_accuracy_key, DEFAULT_TBLITE_ACCURACY))
 
-        st.markdown("**6. Extra Options**")
-        extra_cols = st.columns(3)
-        if refine_input_key not in st.session_state:
-            st.session_state[refine_input_key] = mode == "reactant_product" and init_path_method != "SCAN"
-        refine_input_applicable = (
-            mode == "reactant_product"
-            and bool(do_path)
-            and str(module_settings["init_path_method"]).upper() in {"DMF", "NEB"}
-        )
-        if not refine_input_applicable:
-            st.session_state[refine_input_key] = False
-        refine_input_on = extra_cols[0].checkbox(
-            t('Optimize initial structures'),
-            key=refine_input_key,
-            disabled=not refine_input_applicable,
-        )
-        pick_optpoints_key = f"{session_id}_pick_optpoints"
-        save_fig_key = f"{session_id}_savefig"
-        pick_optpoints_on = extra_cols[1].checkbox(
-            t('Extract optimized points (optpoints)'),
-            key=pick_optpoints_key,
-            **widget_default_kwargs(pick_optpoints_key, value=True),
-        )
-        save_fig_on = extra_cols[2].checkbox(
-            t('Save figures'),
-            key=save_fig_key,
-            **widget_default_kwargs(save_fig_key, value=True),
-        )
-        cross_worker_mode = independent_workers()
-        cross_backend_eligible = (method in MLIP_METHODS or method in {"pyscf", "pyscf_high"}) if cross_worker_mode else method == "orbmol"
-        cross_backend_eligible = cross_backend_eligible and not mf_scan_active and preset != "Figure refresh only"
-        cross_backend_settings = render_cross_backend_settings(
-            session_id,
-            eligible=cross_backend_eligible, cross_worker=cross_worker_mode,
-        )
+            additional_methods = []
+            extra_orbmol_version, extra_tauri_size, extra_upet_size = "v2", "l", "s"
+            if mode == "reactant_product" and not mf_scan_requested and method in MLIP_METHODS:
+                extra_key = f"{session_id}_additional_primary_{method}"
+                additional_methods = st.multiselect(
+                    "Additional Primary methods (independent jobs)",
+                    [m for m in MLIP_METHODS if m != method], key=extra_key,
+                    help="Same structures and workflow settings; a separate queue job for each selected method. Additional methods are vacuum-only.")
+                if additional_methods:
+                    variant_cols = st.columns(len(additional_methods), vertical_alignment="bottom")
+                    for col, extra in zip(variant_cols, additional_methods):
+                        if extra == "orbmol":
+                            extra_orbmol_version = col.selectbox("Additional OrbMol version", ORBMOL_VERSION_OPTIONS, key=f"{session_id}_extra_orbmol_version")
+                        elif extra == "so3lr-tauri":
+                            extra_tauri_size = col.selectbox("Additional Tauri size", list(TAURI_SIZES), index=2, key=f"{session_id}_extra_tauri_size", format_func=str.upper)
+                        elif extra == "upet-omol":
+                            extra_upet_size = col.selectbox("Additional PET-OMol size", list(UPET_SIZES), key=f"{session_id}_extra_upet_size", format_func=str.upper)
+                        elif extra == "hyff-mol-pro":
+                            col.caption(t("HyFF-Mol-Pro v1.5 · vacuum · FP32"))
+                    st.caption(f"{1 + len(additional_methods)} independent Primary jobs. Each job can include DFT refinement and a reserved cross-backend evaluation.")
 
-        st.space("small")
-        with st.container(horizontal=True, horizontal_alignment="right"):
-            reset_defaults_pressed = st.form_submit_button(t('Reset'), icon=":material/restart_alt:")
-            save_defaults_pressed = st.form_submit_button(t('Set as session default'), icon=":material/save:")
-            preview_pressed = st.form_submit_button(t('Preview steps'), icon=":material/account_tree:")
-            submitted = queue_button(st.form_submit_button, t('Add job to queue'), session_id + '_path', type="primary", icon=":material/queue:")
+            # Refine method at the bottom of 3. Method Settings
+            module_settings["refine_calc_type"] = render_refine_method_control(path_prefix)
+
+        # --- Parameters & Output Settings Form ---
+        with st.form(f"new_job_{session_id}", border=True):
+            st.markdown("**4. Calculation Parameters**")
+            param_cols = st.columns(3, vertical_alignment="bottom")
+            charge_key = f"{session_id}_charge"
+            mult_key = f"{session_id}_mult"
+            temp_key = f"{session_id}_temp"
+            charge = param_cols[0].number_input("Charge", step=1, key=charge_key, **widget_default_kwargs(charge_key, value=0))
+            mult = param_cols[1].number_input("Multiplicity", min_value=1, step=1, key=mult_key, **widget_default_kwargs(mult_key, value=1))
+            temp = param_cols[2].number_input("Temperature [K]", key=temp_key, **widget_default_kwargs(temp_key, value=298.15))
+
+            st.markdown("**5. Output Settings**")
+            output_cols = st.columns([1.0, 1.8], vertical_alignment="bottom")
+            with output_cols[0]:
+                result_key = f"{session_id}_res"
+                result_name = Path(st.text_input("result CSV name", key=result_key, **widget_default_kwargs(result_key, value="result.csv"))).name
+            with output_cols[1]:
+                note = st.text_input("job note", key=f"{session_id}_note")
+
+            tauri_prefix = session_id
+            tauri_size = str(st.session_state.get(f"{tauri_prefix}_tauri_size", DEFAULT_TAURI_SIZE))
+            upet_size = str(st.session_state.get(f"{tauri_prefix}_upet_size", DEFAULT_UPET_SIZE))
+            aux_key = f"{tauri_prefix}_tauri_export_aux"
+            out_flags = st.columns([0.85, 1.65])
+            save_fig_on = out_flags[0].checkbox(
+                t('Save figures'),
+                key=save_fig_key,
+                **widget_default_kwargs(save_fig_key, value=True),
+            )
+            tauri_export_aux = out_flags[1].checkbox(
+                t("Export Tauri observables (selected trajectories, extxyz + CSV)"),
+                key=aux_key,
+                disabled=method != "so3lr-tauri" and "so3lr-tauri" not in additional_methods,
+                **widget_default_kwargs(aux_key, value=True),
+            )
+
+            cross_worker_mode = independent_workers()
+            cross_backend_eligible = (method in MLIP_METHODS or method in {"pyscf", "pyscf_high"}) if cross_worker_mode else method == "orbmol"
+            cross_backend_eligible = cross_backend_eligible and not mf_scan_active and preset != "Figure refresh only"
+
+            with st.container(horizontal=True):
+                population_settings = render_population_output_settings(session_id, use_popover=True)
+                cross_backend_settings = render_cross_backend_settings(
+                    session_id,
+                    eligible=cross_backend_eligible,
+                    cross_worker=cross_worker_mode,
+                    use_popover=True,
+                )
+
+            with st.container(horizontal=True, horizontal_alignment="right"):
+                reset_defaults_pressed = st.form_submit_button(t('Reset'), icon=":material/restart_alt:")
+                save_defaults_pressed = st.form_submit_button(t('Set as session default'), icon=":material/save:")
+                preview_pressed = st.form_submit_button(t('Preview steps'), icon=":material/account_tree:")
+                submitted = queue_button(st.form_submit_button, t('Add job to queue'), session_id + '_path', type="primary", icon=":material/queue:")
 
     if reset_defaults_pressed:
         request_reset(session_id, submit_reset_pending_key(session_id, PATH_SUBMIT_SECTION),
@@ -4306,12 +4447,9 @@ def render_concat_submission(session: dict) -> None:
         force=concat_reset_applied,
     )
 
-    st.markdown("## :material/library_add: New Concatenation")
     if concat_reset_applied:
         st.success(t('Restored the session default settings.'))
-    st.caption(t('Concatenate multiple `.xyz` or `.traj` files into one trajectory and, if needed, run batch processing for all frames (optimization, vibrational analysis, energy refinement).'))
 
-    st.markdown(t('#### Input source settings'))
     source_key = f"{session_id}_cat_source_mode"
     source_options = [t('Upload files'), t("Paste XYZ")]
     draft = st.session_state.get(f"{session_id}_followup")
@@ -4326,116 +4464,181 @@ def render_concat_submission(session: dict) -> None:
     if current_source not in source_options:
         st.session_state[source_key] = source_options[0]
 
-    if hasattr(st, "segmented_control"):
-        source_mode = st.segmented_control("input source", source_options, key=source_key, on_change=guard_change, args=(session_id, source_key, st.session_state[source_key]))
-    else:
-        source_mode = st.radio("input source", source_options, key=source_key, horizontal=True, on_change=guard_change, args=(session_id, source_key, st.session_state[source_key]))
+    do_opt_key = f"{session_id}_cat_do_opt"
+    do_vib_key = f"{session_id}_cat_do_vib"
+    do_refine_key = f"{session_id}_cat_do_refine"
+    # Read IRC chain toggle state before instantiating do_opt so Streamlit never
+    # mutates a widget key after instantiation.
+    irc_chain_active = bool(st.session_state.get(f"{session_id}_irc_chain", False))
+    if irc_chain_active:
+        st.session_state[do_opt_key] = False
 
-    if source_mode != t("Follow-up"):
-        draft = None
-    method, orbmol_version, alpb_solvent, tblite_enabled = render_method_live_controls(f"{session_id}_cat")
+    # Top row: 1. Batch processing steps (left) | 2. Input files (right)
+    # Bottom row: Module Settings (left) | 3. Method Settings + Parameters/Output Form (right)
+    top_left, top_right = st.columns([1.0, 1.12], gap="medium")
+    bottom_left, bottom_right = st.columns([1.0, 1.12], gap="medium")
 
-    with st.container(border=True):
-        st.markdown("**1. Input files**")
-
-        uploaded_files = None
-        selected_existing = []
-
-        if source_mode == t("Follow-up"):
-            draft, uploaded_files = show_snapshot(draft)
-        elif source_mode == t("Paste XYZ"):
-            st.caption(t("Include the atom count and a comment line (which may be empty)."))
-            item = xyz_input(f"{session_id}_cat", "input.xyz")
-            uploaded_files = [item] if item else []
-        elif source_mode == t('Upload files'):
-            uploaded_files = st.file_uploader(t('Upload `.traj` or `.xyz` files'), type=["traj", "xyz"], accept_multiple_files=True, key=f"{session_id}_cat_upload")
-        else:
-            labels = [f"{path.relative_to(session_dir(session_id))} ({file_size_label(path)})" for path in existing_inputs]
-            if labels:
-                selected_labels = st.multiselect(t('Select existing files (order is preserved)'), labels, key=f"{session_id}_cat_existing")
-                for label in selected_labels:
-                    selected_existing.append(existing_inputs[labels.index(label)])
-            else:
-                st.caption(t('This session does not have any existing `.traj` or `.xyz` files yet.'))
-                
-    items = selected_existing or uploaded_files or []
-    chain_settings = chain_controls(session_id, items, draft)
-    if chain_settings:
-        if draft and len(draft.get("irc_files", [])) == len(items):
-            items = uploaded_files = [memory_file(*item) for item in draft["irc_files"]]
-        st.session_state[f"{session_id}_cat_do_opt"] = False
-    with st.form(f"new_concat_job_{session_id}", border=True):
-        st.markdown("**2. Batch processing steps (optional)**")
-        step_cols = st.columns(3)
-        do_opt_key = f"{session_id}_cat_do_opt"
-        do_vib_key = f"{session_id}_cat_do_vib"
-        do_refine_key = f"{session_id}_cat_do_refine"
-        do_opt = step_cols[0].checkbox("structure optimization", disabled=bool(chain_settings), key=do_opt_key, **widget_default_kwargs(do_opt_key, value=False))
-        do_vib = step_cols[1].checkbox("Vib", key=do_vib_key, **widget_default_kwargs(do_vib_key, value=False))
-        do_refine = step_cols[2].checkbox("Refine", key=do_refine_key, **widget_default_kwargs(do_refine_key, value=False))
-        
-        st.markdown("**3. Parameters**")
+    # ======================== TOP LEFT: 1. Batch processing steps (optional) ========================
+    with top_left:
         with st.container(border=True):
-            param_cols = st.columns([1, 1.2, 1.2])
-            with param_cols[0]:
-                charge_key = f"{session_id}_cat_charge"
-                mult_key = f"{session_id}_cat_mult"
-                temp_key = f"{session_id}_cat_temp"
-                charge = st.number_input("Charge", step=1, key=charge_key, **widget_default_kwargs(charge_key, value=0))
-                mult = st.number_input("Multiplicity", min_value=1, step=1, key=mult_key, **widget_default_kwargs(mult_key, value=1))
-                temp = st.number_input("Temperature [K]", key=temp_key, **widget_default_kwargs(temp_key, value=298.15))
-            with param_cols[1]:
-                tblite_method = st.selectbox("TBLITE method", ["hybrid", "GFN2-xTB", "GFN1-xTB"], key=f"{session_id}_cat_tblite", disabled=not tblite_enabled)
-            with param_cols[2]:
-                tblite_accuracy_key = f"{session_id}_cat_tblite_accuracy"
-                tblite_accuracy = st.number_input(
+            st.markdown("**1. Batch processing steps (optional)**")
+            step_cols = st.columns(3)
+            do_opt = step_cols[0].checkbox(
+                "structure optimization",
+                disabled=irc_chain_active,
+                key=do_opt_key,
+                **widget_default_kwargs(do_opt_key, value=False),
+            )
+            do_vib = step_cols[1].checkbox("Vib", key=do_vib_key, **widget_default_kwargs(do_vib_key, value=False))
+            do_refine = step_cols[2].checkbox("Refine", key=do_refine_key, **widget_default_kwargs(do_refine_key, value=False))
+            if irc_chain_active:
+                st.caption(t("Structure optimization is disabled while joining IRC trajectories."))
+
+    # ======================== TOP RIGHT: 2. Input files ========================
+    with top_right:
+        with st.container(border=True):
+            st.markdown("**2. Input files**")
+            if hasattr(st, "segmented_control"):
+                source_mode = st.segmented_control(
+                    "Input source",
+                    source_options,
+                    key=source_key,
+                    label_visibility="collapsed",
+                    on_change=guard_change,
+                    args=(session_id, source_key, st.session_state[source_key]),
+                )
+            else:
+                source_mode = st.radio(
+                    "Input source",
+                    source_options,
+                    key=source_key,
+                    horizontal=True,
+                    label_visibility="collapsed",
+                    on_change=guard_change,
+                    args=(session_id, source_key, st.session_state[source_key]),
+                )
+
+            if source_mode != t("Follow-up"):
+                draft = None
+
+            uploaded_files = None
+            selected_existing = []
+
+            if source_mode == t("Follow-up"):
+                draft, uploaded_files = show_snapshot(draft)
+            elif source_mode == t("Paste XYZ"):
+                st.caption(t("Include the atom count and a comment line (which may be empty)."))
+                item = xyz_input(f"{session_id}_cat", "input.xyz")
+                uploaded_files = [item] if item else []
+            elif source_mode == t('Upload files'):
+                uploaded_files = st.file_uploader(t('Upload `.traj` or `.xyz` files'), type=["traj", "xyz"], accept_multiple_files=True, key=f"{session_id}_cat_upload")
+            else:
+                labels = [f"{path.relative_to(session_dir(session_id))} ({file_size_label(path)})" for path in existing_inputs]
+                if labels:
+                    selected_labels = st.multiselect(t('Select existing files (order is preserved)'), labels, key=f"{session_id}_cat_existing")
+                    for label in selected_labels:
+                        selected_existing.append(existing_inputs[labels.index(label)])
+                else:
+                    st.caption(t('This session does not have any existing `.traj` or `.xyz` files yet.'))
+
+            items = selected_existing or uploaded_files or []
+            chain_settings = chain_controls(session_id, items, draft)
+            if chain_settings:
+                if draft and len(draft.get("irc_files", [])) == len(items):
+                    items = uploaded_files = [memory_file(*item) for item in draft["irc_files"]]
+                do_opt = False
+
+    # ======================== BOTTOM LEFT: Module Settings ========================
+    with bottom_left:
+        with st.container(border=True):
+            st.markdown(t("**Module Settings**"))
+            module_settings = render_module_settings(
+                f"{session_id}_cat",
+                include_initial_path_method=False,
+                inline=True,
+                include_refine_method=False,
+            )
+
+    # ======================== BOTTOM RIGHT: 3. Method Settings + Parameters/Output Form ========================
+    with bottom_right:
+        with st.container(border=True):
+            st.markdown("**3. Method Settings**")
+            method, orbmol_version, alpb_solvent, tblite_enabled = render_method_live_controls(
+                f"{session_id}_cat", bordered=False
+            )
+            tblite_key = f"{session_id}_cat_tblite"
+            tblite_accuracy_key = f"{session_id}_cat_tblite_accuracy"
+            if tblite_enabled:
+                tb_cols = st.columns(2, vertical_alignment="bottom")
+                tblite_method = tb_cols[0].selectbox("TBLITE method", ["hybrid", "GFN2-xTB", "GFN1-xTB"], key=tblite_key)
+                tblite_accuracy = tb_cols[1].number_input(
                     "TBLITE accuracy",
                     min_value=0.0001,
                     step=0.001,
                     format="%.4f",
                     key=tblite_accuracy_key,
-                    disabled=not tblite_enabled,
                     **widget_default_kwargs(tblite_accuracy_key, value=DEFAULT_TBLITE_ACCURACY),
                 )
-        st.markdown("**4. Output Settings**")
-        output_cols = st.columns([1, 2.4])
-        with output_cols[0]:
-            result_key = f"{session_id}_cat_res"
-            result_name = Path(st.text_input("result CSV name", key=result_key, **widget_default_kwargs(result_key, value="result.csv"))).name
-        with output_cols[1]:
-            note = st.text_input("job note", key=f"{session_id}_cat_note")
-        population_settings = render_population_output_settings(f"{session_id}_cat")
-        tauri_prefix = f"{session_id}_cat"
-        tauri_size = str(st.session_state.get(f"{tauri_prefix}_tauri_size", DEFAULT_TAURI_SIZE))
-        upet_size = str(st.session_state.get(f"{tauri_prefix}_upet_size", DEFAULT_UPET_SIZE))
-        aux_key = f"{tauri_prefix}_tauri_export_aux"
-        tauri_export_aux = st.checkbox(t("Export Tauri observables (selected trajectories, extxyz + CSV)"),
-            key=aux_key, disabled=method != "so3lr-tauri", **widget_default_kwargs(aux_key, value=True))
+            else:
+                tblite_method = str(st.session_state.get(tblite_key, "hybrid"))
+                tblite_accuracy = float(st.session_state.get(tblite_accuracy_key, DEFAULT_TBLITE_ACCURACY))
 
-        st.markdown("**5. Extra Options**")
-        extra_cols = st.columns(3)
-        save_fig_key = f"{session_id}_cat_savefig"
-        save_fig_on = extra_cols[0].checkbox(
-            t('Save figures'),
-            key=save_fig_key,
-            **widget_default_kwargs(save_fig_key, value=True),
-        )
-        cross_worker_mode = independent_workers()
-        cross_backend_eligible = ((method in MLIP_METHODS or method in {"pyscf", "pyscf_high"}) if cross_worker_mode else method == "orbmol") and not bool(do_opt)
-        cross_backend_settings = render_cross_backend_settings(
-            f"{session_id}_cat",
-            eligible=cross_backend_eligible,
-            allow_optpoints=False, cross_worker=cross_worker_mode,
-        )
-        module_settings = render_module_settings(f"{session_id}_cat", include_initial_path_method=False)
+            module_settings["refine_calc_type"] = render_refine_method_control(f"{session_id}_cat")
 
-        st.space("small")
-        with st.container(horizontal=True, horizontal_alignment="right"):
-            reset_defaults_pressed = st.form_submit_button(t('Reset'), icon=":material/restart_alt:")
-            save_defaults_pressed = st.form_submit_button(t('Set as session default'), icon=":material/save:")
-            preview_pressed = st.form_submit_button(t('Preview steps'), icon=":material/account_tree:")
-            check_chain = chain_settings and st.form_submit_button(t("Preview IRC junctions"))
-            submitted = queue_button(st.form_submit_button, t('Add job to queue'), session_id + '_cat', type="primary", icon=":material/queue:")
+        with st.form(f"new_concat_job_{session_id}", border=True):
+            st.markdown("**4. Parameters**")
+            param_cols = st.columns(3, vertical_alignment="bottom")
+            charge_key = f"{session_id}_cat_charge"
+            mult_key = f"{session_id}_cat_mult"
+            temp_key = f"{session_id}_cat_temp"
+            charge = param_cols[0].number_input("Charge", step=1, key=charge_key, **widget_default_kwargs(charge_key, value=0))
+            mult = param_cols[1].number_input("Multiplicity", min_value=1, step=1, key=mult_key, **widget_default_kwargs(mult_key, value=1))
+            temp = param_cols[2].number_input("Temperature [K]", key=temp_key, **widget_default_kwargs(temp_key, value=298.15))
+
+            st.markdown("**5. Output Settings**")
+            output_cols = st.columns([1.0, 1.8], vertical_alignment="bottom")
+            with output_cols[0]:
+                result_key = f"{session_id}_cat_res"
+                result_name = Path(st.text_input("result CSV name", key=result_key, **widget_default_kwargs(result_key, value="result.csv"))).name
+            with output_cols[1]:
+                note = st.text_input("job note", key=f"{session_id}_cat_note")
+
+            tauri_prefix = f"{session_id}_cat"
+            tauri_size = str(st.session_state.get(f"{tauri_prefix}_tauri_size", DEFAULT_TAURI_SIZE))
+            upet_size = str(st.session_state.get(f"{tauri_prefix}_upet_size", DEFAULT_UPET_SIZE))
+            aux_key = f"{tauri_prefix}_tauri_export_aux"
+            save_fig_key = f"{session_id}_cat_savefig"
+            out_flags = st.columns([0.85, 1.65])
+            save_fig_on = out_flags[0].checkbox(
+                t('Save figures'),
+                key=save_fig_key,
+                **widget_default_kwargs(save_fig_key, value=True),
+            )
+            tauri_export_aux = out_flags[1].checkbox(
+                t("Export Tauri observables (selected trajectories, extxyz + CSV)"),
+                key=aux_key,
+                disabled=method != "so3lr-tauri",
+                **widget_default_kwargs(aux_key, value=True),
+            )
+
+            cross_worker_mode = independent_workers()
+            cross_backend_eligible = ((method in MLIP_METHODS or method in {"pyscf", "pyscf_high"}) if cross_worker_mode else method == "orbmol") and not bool(do_opt)
+            with st.container(horizontal=True):
+                population_settings = render_population_output_settings(f"{session_id}_cat", use_popover=True)
+                cross_backend_settings = render_cross_backend_settings(
+                    f"{session_id}_cat",
+                    eligible=cross_backend_eligible,
+                    allow_optpoints=False,
+                    cross_worker=cross_worker_mode,
+                    use_popover=True,
+                )
+
+            with st.container(horizontal=True, horizontal_alignment="right"):
+                reset_defaults_pressed = st.form_submit_button(t('Reset'), icon=":material/restart_alt:")
+                save_defaults_pressed = st.form_submit_button(t('Set as session default'), icon=":material/save:")
+                preview_pressed = st.form_submit_button(t('Preview steps'), icon=":material/account_tree:")
+                check_chain = chain_settings and st.form_submit_button(t("Preview IRC junctions"))
+                submitted = queue_button(st.form_submit_button, t('Add job to queue'), session_id + '_cat', type="primary", icon=":material/queue:")
 
     if reset_defaults_pressed:
         st.session_state[submit_reset_pending_key(session_id, CONCAT_SUBMIT_SECTION)] = True
