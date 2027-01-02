@@ -23,12 +23,16 @@ from colab_env_manager import (
     DEFAULT_ENV_ROOT,
     DEFAULT_SO3LR_REF,
     DEFAULT_TAURI_ROOT,
+    GPU4PYSCF_ENV_KEYS,
+    LOCAL_CUPY_CACHE_DIR,
     WORKER_TO_ENV,
     build_worker_env,
     ensure_environment,
     env_key_for_worker,
     get_env_spec,
     is_env_ready,
+    sync_cupy_cache_from_drive,
+    sync_cupy_cache_to_drive,
 )
 
 SUPPORTED_WORKERS = set(WORKER_TO_ENV)
@@ -321,23 +325,29 @@ def process_one_bundle(
             raise ValueError(f"Unsupported Colab worker {worker!r}")
 
         # Fail fast on invalid PySCF profiles when deferred DFT refinement is requested
-        # and the main (GPU4PySCF) environment is already available on local SSD.
+        # and a GPU4PySCF environment is already available on local SSD.
         if req.get("deferred_refine") and auto_setup and env_resolver is None and python_bin is None:
-            main_spec = get_env_spec(
-                "orbmol_gpu4pyscf",
-                env_root=resolved_env_root,
-                main_env_dir=env_dir,
-                tauri_root=tauri_root,
-            )
-            exit_code = _preflight_deferred_pyscf_profile(
-                work_dir=work_dir,
-                req=req,
-                repo_dir=repo_dir,
-                drive_root=drive_root,
-                main_env_dir=main_spec.env_dir,
-                stdout_log=stdout_log,
-                running_dir=running_dir,
-            )
+            preflight_spec = None
+            for candidate_key in (env_key_for_worker("main"), "orbmol_gpu4pyscf"):
+                cand = get_env_spec(
+                    candidate_key,
+                    env_root=resolved_env_root,
+                    main_env_dir=env_dir,
+                    tauri_root=tauri_root,
+                )
+                if cand.python_bin.exists():
+                    preflight_spec = cand
+                    break
+            if preflight_spec is not None:
+                exit_code = _preflight_deferred_pyscf_profile(
+                    work_dir=work_dir,
+                    req=req,
+                    repo_dir=repo_dir,
+                    drive_root=drive_root,
+                    main_env_dir=preflight_spec.env_dir,
+                    stdout_log=stdout_log,
+                    running_dir=running_dir,
+                )
 
         stages = [("primary", worker, "app_core.container_worker")]
         if req.get("deferred_refine"):
@@ -362,8 +372,19 @@ def process_one_bundle(
                     rebuild_envs=active_rebuilds,
                     env_resolver=env_resolver,
                 )
+                stage_env_key = env_key_for_worker(kind)
+                use_cupy_cache = (
+                    stage_env_key in GPU4PYSCF_ENV_KEYS
+                    and env_resolver is None
+                    and python_bin is None
+                )
+                cupy_cache_dir = work_root / "cupy_cache" if use_cupy_cache else LOCAL_CUPY_CACHE_DIR
+                if use_cupy_cache:
+                    warmed = sync_cupy_cache_from_drive(drive_root, cupy_cache_dir)
+                    if warmed:
+                        print(f"[Colab] Warmed {warmed} cached CuPy kernel(s) onto local SSD", flush=True)
                 print(
-                    f"[Colab] {pending_bundle.name} | {kind} ({env_key_for_worker(kind)}) | {stage}",
+                    f"[Colab] {pending_bundle.name} | {kind} ({stage_env_key}) | {stage}",
                     flush=True,
                 )
                 env = build_worker_env(
@@ -371,19 +392,26 @@ def process_one_bundle(
                     drive_root=drive_root,
                     worker_kind=kind,
                     env_dir=stage_env_dir,
+                    cupy_cache_dir=cupy_cache_dir,
                 )
                 append_log = idx > 0 or stdout_log.is_file()
-                exit_code = run_stage_subprocess(
-                    python_bin=stage_python,
-                    module_name=module,
-                    work_dir=work_dir,
-                    running_dir=running_dir,
-                    stdout_log=stdout_log,
-                    env=env,
-                    req=req,
-                    stage=stage,
-                    append_log=append_log,
-                )
+                try:
+                    exit_code = run_stage_subprocess(
+                        python_bin=stage_python,
+                        module_name=module,
+                        work_dir=work_dir,
+                        running_dir=running_dir,
+                        stdout_log=stdout_log,
+                        env=env,
+                        req=req,
+                        stage=stage,
+                        append_log=append_log,
+                    )
+                finally:
+                    if use_cupy_cache:
+                        saved_kernels = sync_cupy_cache_to_drive(drive_root, cupy_cache_dir)
+                        if saved_kernels:
+                            print(f"[Colab] Saved {saved_kernels} new CuPy kernel(s) to Drive cache", flush=True)
                 if exit_code:
                     break
     except Exception as exc:

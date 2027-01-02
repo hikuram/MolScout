@@ -1,18 +1,20 @@
-"""Dynamic per-MLIP virtual environment manager for Google Colab (stdlib only).
+"""Dynamic per-backend virtual environment manager for Google Colab (stdlib only).
 
 Maps MolScout v3 worker kinds to isolated Python 3.12 virtual environments on
 local Colab SSD, with Google Drive .tar.zst archive caching and persistent
-model-weight caches:
+model-weight / CuPy kernel caches:
 
-  - orbmol / main / legacy -> orbmol_gpu4pyscf  (OrbMol + TBLite + PySCF/GPU4PySCF)
-  - tauri                  -> tauri             (SO3LR Tauri, JAX CUDA 12, uv.lock)
-  - upet                   -> upet              (UPET 0.3.1 / PET-OMol-S/L, Torch 2.12)
-  - hyff                   -> hyff              (HyFF-Mol-Pro v1.5, Torch 2.7.1 cu128)
+  - main            -> gpu4pyscf         (PyTorch-free PySCF + GPU4PySCF + CuPy + verified cuTENSOR)
+  - orbmol / legacy -> orbmol_gpu4pyscf  (OrbMol + TBLite + PySCF/GPU4PySCF for MF-SCAN/legacy)
+  - tauri           -> tauri             (SO3LR Tauri, JAX CUDA 12, uv.lock)
+  - upet            -> upet              (UPET 0.3.1 / PET-OMol-S/L, Torch 2.12)
+  - hyff            -> hyff              (HyFF-Mol-Pro v1.5, Torch 2.7.1 cu128)
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -28,6 +30,7 @@ DEFAULT_ENV_ROOT = Path("/opt/molscout_envs")
 DEFAULT_TAURI_ROOT = Path("/opt/so3lr")
 DEFAULT_TAURI_REVISION_FILE = Path("/opt/so3lr-revision.txt")
 DEFAULT_SO3LR_REF = "main"
+LOCAL_CUPY_CACHE_DIR = Path("/content/molscout_cupy_cache")
 
 DEFAULT_MAIN_TORCH_SPEC = "torch==2.12.1"
 DEFAULT_MAIN_TORCH_INDEX = "https://download.pytorch.org/whl/cu126"
@@ -53,16 +56,21 @@ UPET_CHECKPOINTS: dict[str, tuple[str, str]] = {
     ),
 }
 
+# Plan A routing:
+# - `main` (standalone PySCF/PySCF High, Figure refresh, and ALL deferred DFT
+#   refinement stages) runs in a clean, PyTorch-free `gpu4pyscf` environment.
+# - `orbmol` and `legacy` (MF-SCAN / coupled OrbMol+PySCF) use `orbmol_gpu4pyscf`.
 WORKER_TO_ENV: dict[str, str] = {
+    "main": "gpu4pyscf",
     "orbmol": "orbmol_gpu4pyscf",
-    "main": "orbmol_gpu4pyscf",
     "legacy": "orbmol_gpu4pyscf",
     "tauri": "tauri",
     "upet": "upet",
     "hyff": "hyff",
 }
 
-ENV_KEYS: tuple[str, ...] = ("orbmol_gpu4pyscf", "tauri", "upet", "hyff")
+ENV_KEYS: tuple[str, ...] = ("gpu4pyscf", "orbmol_gpu4pyscf", "tauri", "upet", "hyff")
+GPU4PYSCF_ENV_KEYS: frozenset[str] = frozenset({"gpu4pyscf", "orbmol_gpu4pyscf"})
 
 COMMON_SCI_PACKAGES: tuple[str, ...] = (
     "ase>=3.28.0",
@@ -78,6 +86,14 @@ COMMON_SCI_PACKAGES: tuple[str, ...] = (
     "scipy>=1.14.0",
     "seaborn>=0.13.2",
     "sella>=2.6.0",
+)
+
+GPU4PYSCF_PACKAGES: tuple[str, ...] = (
+    "pyscf>=2.13.0",
+    "pyscf-dispersion",
+    "gpu4pyscf-cuda12x",
+    "cupy-cuda12x",
+    "cutensor-cu12",
 )
 
 TAURI_EXTRA_PACKAGES: tuple[str, ...] = (
@@ -97,11 +113,58 @@ APT_MARKER = Path("/tmp/.molscout_colab_apt_ready")
 READY_MARKER_NAME = ".molscout_env_ready"
 
 ENV_IMPORT_PROBES: dict[str, str] = {
+    "gpu4pyscf": "import pyscf, gpu4pyscf, cupy",
     "orbmol_gpu4pyscf": "import orb_models, pyscf",
     "tauri": "import so3lr",
     "upet": "import upet",
     "hyff": "import hyff",
 }
+
+CUTENSOR_DIAG_SCRIPT = """
+import ctypes, ctypes.util, json, warnings
+info = {}
+for mod_name in ("pyscf", "gpu4pyscf", "cupy"):
+    try:
+        mod = __import__(mod_name)
+        info[mod_name] = getattr(mod, "__version__", "unknown")
+    except Exception as exc:
+        info[mod_name] = f"ERROR: {type(exc).__name__}: {exc}"
+try:
+    import cupy
+    info["cuda_runtime"] = cupy.cuda.runtime.runtimeGetVersion()
+    info["gpu_count"] = cupy.cuda.runtime.getDeviceCount()
+    if info["gpu_count"] > 0:
+        props = cupy.cuda.runtime.getDeviceProperties(0)
+        raw_name = props.get("name", b"")
+        info["gpu_name"] = raw_name.decode("utf-8", "replace") if isinstance(raw_name, bytes) else str(raw_name)
+except Exception as exc:
+    info["cupy_runtime_error"] = f"{type(exc).__name__}: {exc}"
+try:
+    lib = ctypes.CDLL("libcutensor.so.2")
+    info["libcutensor_dlopen"] = True
+    try:
+        ver_fn = lib.cutensorGetVersion
+        ver_fn.restype = ctypes.c_size_t
+        info["libcutensor_version"] = int(ver_fn())
+    except Exception:
+        pass
+except Exception as exc:
+    info["libcutensor_dlopen"] = False
+    info["libcutensor_error"] = f"{type(exc).__name__}: {exc}"
+with warnings.catch_warnings(record=True) as caught:
+    warnings.simplefilter("always")
+    try:
+        import gpu4pyscf.lib.cutensor as gct
+        engine = getattr(gct, "contract_engine", None)
+        if engine is None:
+            has_lib = getattr(gct, "libcutensor", None) is not None
+            engine = "cutensor" if has_lib else "unknown"
+        info["gpu4pyscf_cutensor_engine"] = str(engine)
+    except Exception as exc:
+        info["gpu4pyscf_cutensor_engine"] = f"ERROR: {type(exc).__name__}: {exc}"
+    info["warnings"] = [str(w.message) for w in caught]
+print(json.dumps(info, ensure_ascii=False))
+"""
 
 
 @dataclass(frozen=True)
@@ -135,6 +198,15 @@ def get_env_spec(
             env_dir=target,
             python_bin=target / "bin" / "python",
             archive_name="orbmol_gpu4pyscf.tar.zst",
+            archive_targets=(target,),
+        )
+    if env_key == "gpu4pyscf":
+        target = env_root / "gpu4pyscf"
+        return EnvSpec(
+            env_key=env_key,
+            env_dir=target,
+            python_bin=target / "bin" / "python",
+            archive_name="gpu4pyscf.tar.zst",
             archive_targets=(target,),
         )
     if env_key == "tauri":
@@ -229,6 +301,7 @@ def ensure_cache_dirs(drive_root: Path) -> None:
         ("cache", "torch"),
         ("cache", "upet_models", "models"),
         ("cache", "hyff"),
+        ("cache", "cupy_cache"),
         ("queue", "pending"),
         ("queue", "running"),
         ("queue", "done"),
@@ -342,22 +415,250 @@ def ensure_uv(
     return uv_bin
 
 
+def _discover_cuda_and_native_lib_dirs(env_dir: Path) -> list[str]:
+    """Find libcutensor, CUDA runtime/cuBLAS, cupy_cuda_lib, and tblite dirs."""
+    found: list[str] = []
+    seen: set[str] = set()
+
+    def _add(path: Path) -> None:
+        if path.is_dir():
+            text = str(path)
+            if text not in seen:
+                seen.add(text)
+                found.append(text)
+
+    # 1. Any libcutensor.so* shipped inside the venv (covers cutensor/lib, cutensor/lib/12,
+    #    nvidia/cutensor/lib, and env_dir/share/cupy_cuda_lib/.../lib).
+    for pattern in ("lib/python*/site-packages/**/libcutensor.so*", "share/cupy_cuda_lib/**/libcutensor.so*"):
+        for so in sorted(env_dir.glob(pattern)):
+            _add(so.parent)
+
+    # 2. Additional native libs in site-packages (cuBLAS / cuTENSOR / tblite)
+    for sp in sorted((env_dir / "lib").glob("python*/site-packages")):
+        for rel in ("nvidia/cublas/lib", "nvidia/cusolver/lib", "nvidia/cuda_runtime/lib", "tblite.libs"):
+            _add(sp / rel)
+
+    # 3. Colab / system CUDA 12 libraries (provides libcublasLt.so.12 needed by libcutensor.so.2)
+    for sys_dir in (
+        Path("/usr/local/cuda/lib64"),
+        Path("/usr/local/cuda-12/lib64"),
+        Path("/usr/lib64-nvidia"),
+    ):
+        _add(sys_dir)
+
+    return found
+
+
+def _link_env_cupy_cuda_lib(env_dir: Path) -> None:
+    """Expose archived cupy_cuda_lib at ~/.cupy/cuda_lib if present in the venv."""
+    bundled = env_dir / "share" / "cupy_cuda_lib"
+    if not bundled.is_dir():
+        return
+    cupy_home = Path.home() / ".cupy"
+    cupy_home.mkdir(parents=True, exist_ok=True)
+    target = cupy_home / "cuda_lib"
+    try:
+        if target.is_symlink():
+            if target.resolve() == bundled.resolve():
+                return
+            target.unlink()
+        elif target.is_dir():
+            shutil.rmtree(target)
+        elif target.exists():
+            target.unlink()
+        target.symlink_to(bundled)
+    except OSError:
+        pass
+
+
 def register_cutensor_ldconfig(
     env_dir: Path,
     *,
     log_handle=None,
     heartbeat_cb: Callable[[], None] | None = None,
 ) -> None:
-    so_files = list((env_dir / "lib").glob("python*/site-packages/**/libcutensor.so*"))
-    if so_files:
-        lib_dir = str(so_files[0].parent)
-        Path("/etc/ld.so.conf.d/cutensor.conf").write_text(lib_dir + "\n", encoding="utf-8")
-        run_logged_command(["ldconfig"], log_handle=log_handle, heartbeat_cb=heartbeat_cb)
-        msg = f"[Colab] Registered cuTENSOR: {lib_dir}\n"
+    """Register discovered cuTENSOR & CUDA library paths with ldconfig."""
+    _link_env_cupy_cuda_lib(env_dir)
+    lib_dirs = _discover_cuda_and_native_lib_dirs(env_dir)
+    cutensor_dirs = [
+        d for d in lib_dirs
+        if any(Path(d).glob("libcutensor.so*"))
+    ]
+    if cutensor_dirs:
+        # Include CUDA runtime dirs alongside cuTENSOR so libcublasLt.so.12 resolves too.
+        conf_lines = list(dict.fromkeys([*cutensor_dirs, *lib_dirs]))
+        try:
+            Path("/etc/ld.so.conf.d/cutensor.conf").write_text(
+                "\n".join(conf_lines) + "\n", encoding="utf-8"
+            )
+            run_logged_command(["ldconfig"], log_handle=log_handle, heartbeat_cb=heartbeat_cb)
+        except OSError:
+            pass
+        msg = f"[Colab] Registered cuTENSOR paths: {', '.join(cutensor_dirs)}\n"
         print(msg, end="", flush=True)
         if log_handle is not None:
             log_handle.write(msg)
             log_handle.flush()
+
+
+def sync_cupy_cache_from_drive(
+    drive_root: Path,
+    local_cache: Path = LOCAL_CUPY_CACHE_DIR,
+) -> int:
+    """Warm local SSD CuPy kernel cache from Google Drive (copy missing files only)."""
+    src = drive_root / "cache" / "cupy_cache"
+    local_cache.mkdir(parents=True, exist_ok=True)
+    if not src.is_dir():
+        return 0
+    copied = 0
+    for item in src.iterdir():
+        if not item.is_file() or item.name.startswith("."):
+            continue
+        dst = local_cache / item.name
+        if not dst.exists():
+            try:
+                shutil.copy2(item, dst)
+                copied += 1
+            except OSError:
+                continue
+    return copied
+
+
+def sync_cupy_cache_to_drive(
+    drive_root: Path,
+    local_cache: Path = LOCAL_CUPY_CACHE_DIR,
+) -> int:
+    """Persist newly compiled CuPy CUDA kernels from local SSD back to Google Drive."""
+    if not local_cache.is_dir():
+        return 0
+    dst_root = drive_root / "cache" / "cupy_cache"
+    dst_root.mkdir(parents=True, exist_ok=True)
+    copied = 0
+    for item in local_cache.iterdir():
+        if not item.is_file() or item.name.startswith("."):
+            continue
+        dst = dst_root / item.name
+        if not dst.exists():
+            tmp = dst_root / f".{item.name}.tmp"
+            try:
+                shutil.copy2(item, tmp)
+                os.replace(tmp, dst)
+                copied += 1
+            except OSError:
+                tmp.unlink(missing_ok=True)
+                continue
+    return copied
+
+
+def diagnose_gpu4pyscf_env(
+    env_dir: Path,
+    *,
+    repo_dir: Path | None = None,
+    drive_root: Path | None = None,
+    worker_kind: str = "main",
+) -> dict:
+    """Inspect PySCF / GPU4PySCF / CuPy / cuTENSOR status inside an environment."""
+    py = env_dir / "bin" / "python"
+    if not py.exists():
+        return {"error": f"Python not found: {py}"}
+    if repo_dir is not None and drive_root is not None:
+        env = build_worker_env(
+            repo_dir=repo_dir,
+            drive_root=drive_root,
+            worker_kind=worker_kind,
+            env_dir=env_dir,
+        )
+    else:
+        env = os.environ.copy()
+        lib_dirs = _discover_cuda_and_native_lib_dirs(env_dir)
+        if lib_dirs:
+            existing = env.get("LD_LIBRARY_PATH", "")
+            env["LD_LIBRARY_PATH"] = ":".join(lib_dirs + ([existing] if existing else []))
+        env["CUPY_ACCELERATORS"] = "cutensor,cub,nvmath"
+
+    proc = subprocess.run(
+        [str(py), "-c", CUTENSOR_DIAG_SCRIPT],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    for line in reversed(proc.stdout.splitlines()):
+        line = line.strip()
+        if line.startswith("{") and line.endswith("}"):
+            try:
+                return json.loads(line)
+            except json.JSONDecodeError:
+                pass
+    return {
+        "returncode": proc.returncode,
+        "stdout": proc.stdout.strip()[-500:],
+        "stderr": proc.stderr.strip()[-500:],
+    }
+
+
+def _ensure_cutensor_working(
+    spec: EnvSpec,
+    *,
+    log_handle=None,
+    heartbeat_cb: Callable[[], None] | None = None,
+) -> dict:
+    """Verify cuTENSOR loads cleanly; fall back to cupyx.tools.install_library if needed."""
+    register_cutensor_ldconfig(spec.env_dir, log_handle=log_handle, heartbeat_cb=heartbeat_cb)
+    diag = diagnose_gpu4pyscf_env(spec.env_dir)
+    engine = str(diag.get("gpu4pyscf_cutensor_engine", "")).lower()
+    dlopen_ok = bool(diag.get("libcutensor_dlopen"))
+
+    if engine == "cutensor" and dlopen_ok:
+        msg = f"[Colab] GPU4PySCF cuTENSOR verified: {json.dumps(diag, ensure_ascii=False)}\n"
+        print(msg, end="", flush=True)
+        if log_handle is not None:
+            log_handle.write(msg)
+            log_handle.flush()
+        return diag
+
+    # Fallback: Colab-proven cupyx.tools.install_library (for CuPy v13.x / wheel ABI mismatch).
+    # Store into <env_dir>/share/cupy_cuda_lib so it is automatically preserved in .tar.zst!
+    msg = (
+        f"[Colab] cuTENSOR wheel check returned engine={engine!r}, dlopen={dlopen_ok}. "
+        "Running cupyx.tools.install_library --cuda 12.x --library cutensor fallback...\n"
+    )
+    print(msg, end="", flush=True)
+    if log_handle is not None:
+        log_handle.write(msg)
+        log_handle.flush()
+
+    install_env = os.environ.copy()
+    try:
+        run_logged_command(
+            [str(spec.python_bin), "-m", "cupyx.tools.install_library", "--cuda", "12.x", "--library", "cutensor"],
+            env=install_env,
+            log_handle=log_handle,
+            heartbeat_cb=heartbeat_cb,
+        )
+        home_cuda_lib = Path.home() / ".cupy" / "cuda_lib"
+        bundled = spec.env_dir / "share" / "cupy_cuda_lib"
+        if home_cuda_lib.is_dir() and not home_cuda_lib.is_symlink():
+            if bundled.exists():
+                shutil.rmtree(bundled)
+            bundled.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(home_cuda_lib, bundled)
+            _link_env_cupy_cuda_lib(spec.env_dir)
+    except Exception as exc:
+        warn = f"[Colab] cupyx.tools.install_library fallback skipped/failed: {exc}\n"
+        print(warn, end="", flush=True)
+        if log_handle is not None:
+            log_handle.write(warn)
+            log_handle.flush()
+
+    register_cutensor_ldconfig(spec.env_dir, log_handle=log_handle, heartbeat_cb=heartbeat_cb)
+    diag = diagnose_gpu4pyscf_env(spec.env_dir)
+    final_msg = f"[Colab] GPU4PySCF post-setup diagnostics: {json.dumps(diag, ensure_ascii=False)}\n"
+    print(final_msg, end="", flush=True)
+    if log_handle is not None:
+        log_handle.write(final_msg)
+        log_handle.flush()
+    return diag
 
 
 def _find_python_312(
@@ -453,14 +754,14 @@ def _restore_environment(
         heartbeat_cb=heartbeat_cb,
     )
     repair_venv_python_symlink(spec.env_dir, log_handle=log_handle, heartbeat_cb=heartbeat_cb)
+    if spec.env_key in GPU4PYSCF_ENV_KEYS:
+        register_cutensor_ldconfig(spec.env_dir, log_handle=log_handle, heartbeat_cb=heartbeat_cb)
     if not is_env_ready(spec):
         _cleanup_env_targets(spec)
         raise RuntimeError(
             f"Restored cache {archive} is incomplete or broken for '{spec.env_key}'. "
             f"Rebuild with REBUILD_ENVS=['{spec.env_key}']."
         )
-    if spec.env_key == "orbmol_gpu4pyscf":
-        register_cutensor_ldconfig(spec.env_dir, log_handle=log_handle, heartbeat_cb=heartbeat_cb)
 
 
 def _create_venv_and_install_torch(
@@ -494,6 +795,34 @@ def _create_venv_and_install_torch(
     constraint_file.write_text(torch_ver + "\n", encoding="utf-8")
 
 
+def _build_gpu4pyscf(
+    spec: EnvSpec,
+    drive_root: Path,
+    *,
+    log_handle=None,
+    heartbeat_cb: Callable[[], None] | None = None,
+) -> None:
+    """Build a dedicated, PyTorch-free GPU4PySCF environment (Plan A)."""
+    del drive_root
+    uv_bin = ensure_uv(log_handle=log_handle, heartbeat_cb=heartbeat_cb)
+    if spec.env_dir.exists():
+        shutil.rmtree(spec.env_dir)
+    spec.env_dir.parent.mkdir(parents=True, exist_ok=True)
+    run_logged_command(
+        [uv_bin, "venv", "--python", "3.12", "--python-preference", "system", str(spec.env_dir)],
+        log_handle=log_handle,
+        heartbeat_cb=heartbeat_cb,
+    )
+    # Install from standard PyPI only (no PyTorch cu126 extra index interference).
+    pkgs = [*COMMON_SCI_PACKAGES, *GPU4PYSCF_PACKAGES]
+    run_logged_command(
+        [uv_bin, "pip", "install", "--python", str(spec.python_bin), *pkgs],
+        log_handle=log_handle,
+        heartbeat_cb=heartbeat_cb,
+    )
+    _ensure_cutensor_working(spec, log_handle=log_handle, heartbeat_cb=heartbeat_cb)
+
+
 def _build_orbmol_gpu4pyscf(
     spec: EnvSpec,
     drive_root: Path,
@@ -517,17 +846,13 @@ def _build_orbmol_gpu4pyscf(
         log_handle=log_handle,
         heartbeat_cb=heartbeat_cb,
     )
-    pkgs = [
+    mlip_pkgs = [
         *COMMON_SCI_PACKAGES,
-        "pyscf-dispersion",
         f"orb-models @ git+https://github.com/orbital-materials/orb-models.git@{orbmol_ref}",
         f"nvalchemi-toolkit-ops=={NVALCHEMI_VERSION}",
-        "cupy-cuda12x",
-        "cutensor-cu12",
-        "gpu4pyscf-cuda12x",
     ]
     if install_tblite:
-        pkgs.append("tblite>=0.6.0")
+        mlip_pkgs.append("tblite>=0.6.0")
     run_logged_command(
         [
             uv_bin,
@@ -541,12 +866,27 @@ def _build_orbmol_gpu4pyscf(
             "unsafe-best-match",
             "-c",
             str(constraint_file),
-            *pkgs,
+            *mlip_pkgs,
         ],
         log_handle=log_handle,
         heartbeat_cb=heartbeat_cb,
     )
-    register_cutensor_ldconfig(spec.env_dir, log_handle=log_handle, heartbeat_cb=heartbeat_cb)
+    # Install GPU4PySCF / CuPy / cuTENSOR cleanly from standard PyPI (keeping Torch pinned)
+    run_logged_command(
+        [
+            uv_bin,
+            "pip",
+            "install",
+            "--python",
+            str(spec.python_bin),
+            "-c",
+            str(constraint_file),
+            *GPU4PYSCF_PACKAGES,
+        ],
+        log_handle=log_handle,
+        heartbeat_cb=heartbeat_cb,
+    )
+    _ensure_cutensor_working(spec, log_handle=log_handle, heartbeat_cb=heartbeat_cb)
 
     cache_env = os.environ.copy()
     cache_env["HF_HOME"] = str(drive_root / "cache" / "huggingface")
@@ -773,11 +1113,7 @@ def _download_hyff_source(
     log_handle=None,
     heartbeat_cb: Callable[[], None] | None = None,
 ) -> Path:
-    """Download and extract the HyFF source subdirectory locally.
-
-    Avoids uv's inability to infer archive format on extensionless GitHub
-    codeload URLs (`.../tar.gz/<sha>#subdirectory=AI4Science/hyff`).
-    """
+    """Download and extract the HyFF source subdirectory locally."""
     url = f"https://codeload.github.com/Tencent-Hunyuan/Hyra-results/tar.gz/{hyff_rev}"
     tarball = dest_dir / f"hyra-{hyff_rev}.tar.gz"
     msg = f"[Colab] Fetching HyFF source archive: {url}\n"
@@ -953,7 +1289,7 @@ def ensure_environment(
     )
 
     if not rebuild and is_env_ready(spec):
-        if env_key == "orbmol_gpu4pyscf":
+        if env_key in GPU4PYSCF_ENV_KEYS:
             register_cutensor_ldconfig(spec.env_dir, log_handle=log_handle, heartbeat_cb=heartbeat_cb)
         elif env_key == "upet":
             ensure_upet_checkpoints(
@@ -1020,7 +1356,14 @@ def ensure_environment(
         log_handle.flush()
 
     try:
-        if env_key == "orbmol_gpu4pyscf":
+        if env_key == "gpu4pyscf":
+            _build_gpu4pyscf(
+                spec,
+                drive_root,
+                log_handle=log_handle,
+                heartbeat_cb=heartbeat_cb,
+            )
+        elif env_key == "orbmol_gpu4pyscf":
             _build_orbmol_gpu4pyscf(
                 spec,
                 drive_root,
@@ -1073,6 +1416,7 @@ def build_worker_env(
     drive_root: Path,
     worker_kind: str,
     env_dir: Path,
+    cupy_cache_dir: Path | None = None,
 ) -> dict[str, str]:
     env = os.environ.copy()
     env.update(
@@ -1090,7 +1434,9 @@ def build_worker_env(
     )
 
     if worker_kind in {"orbmol", "main", "legacy"}:
-        env["CUPY_ACCELERATORS"] = "cutensor,cub"
+        env["CUPY_ACCELERATORS"] = "cutensor,cub,nvmath"
+        env["CUPY_CACHE_DIR"] = str(cupy_cache_dir or LOCAL_CUPY_CACHE_DIR)
+        env.setdefault("OMP_NUM_THREADS", str(min(os.cpu_count() or 4, 8)))
     elif worker_kind == "tauri":
         env["XLA_PYTHON_CLIENT_PREALLOCATE"] = "false"
         env["JAX_ENABLE_X64"] = "true"
@@ -1100,12 +1446,7 @@ def build_worker_env(
     elif worker_kind == "hyff":
         env["HYFF_HOME"] = str(drive_root / "cache" / "hyff")
 
-    lib_candidates: list[str] = []
-    for sp in (env_dir / "lib").glob("python*/site-packages"):
-        for pattern in ("nvidia/cutensor/lib", "cutensor/lib", "tblite.libs"):
-            cand = sp / pattern
-            if cand.is_dir():
-                lib_candidates.append(str(cand))
+    lib_candidates = _discover_cuda_and_native_lib_dirs(env_dir)
     if lib_candidates:
         existing = env.get("LD_LIBRARY_PATH", "")
         env["LD_LIBRARY_PATH"] = ":".join(lib_candidates + ([existing] if existing else []))
