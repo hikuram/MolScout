@@ -462,8 +462,8 @@ class ColabBridgeTestCase(unittest.TestCase):
                 self.assertTrue(primary_info["hyff_home"].endswith("cache/hyff"))
 
             self.assertEqual(refine_info["worker"], "main")
-            self.assertEqual(refine_info["cupy"], "cutensor,cub")
-            self.assertTrue(refine_info["path_head"].endswith("envs/orbmol_gpu4pyscf/bin"))
+            self.assertEqual(refine_info["cupy"], "cutensor,cub,nvmath")
+            self.assertTrue(refine_info["path_head"].endswith("envs/gpu4pyscf/bin"))
 
     def test_auto_setup_invokes_env_manager_with_upet_size_and_heartbeat(self) -> None:
         from unittest.mock import patch
@@ -717,6 +717,62 @@ class ColabBridgeTestCase(unittest.TestCase):
         log_txt = stdout_log.read_text(encoding="utf-8")
         self.assertNotIn("SyntaxError", log_txt)
         self.assertIn("invalid xc in pyscf_high", log_txt)
+
+
+
+    def test_plan_a_gpu4pyscf_env_routing_cutensor_discovery_and_cupy_cache_sync(self) -> None:
+        import colab_env_manager as mgr
+
+        # 1. Worker-to-env routing separates `main` into dedicated `gpu4pyscf`
+        self.assertEqual(mgr.env_key_for_worker("main"), "gpu4pyscf")
+        self.assertEqual(mgr.env_key_for_worker("orbmol"), "orbmol_gpu4pyscf")
+        self.assertEqual(mgr.env_key_for_worker("legacy"), "orbmol_gpu4pyscf")
+        self.assertEqual(mgr.env_key_for_worker("tauri"), "tauri")
+        self.assertEqual(mgr.env_key_for_worker("upet"), "upet")
+        self.assertEqual(mgr.env_key_for_worker("hyff"), "hyff")
+
+        # 2. Dynamic libcutensor discovery works across nested wheel and bundled layouts
+        fake_env = self.tmp_path / "envs" / "gpu4pyscf"
+        self.assertIn("nvidia-cublas-cu12", mgr.GPU4PYSCF_PACKAGES)
+        nested_cutensor = fake_env / "lib" / "python3.12" / "site-packages" / "cutensor" / "lib" / "12"
+        cublas_lib = fake_env / "lib" / "python3.12" / "site-packages" / "nvidia" / "cublas" / "lib"
+        nvrtc_lib = fake_env / "lib" / "python3.12" / "site-packages" / "nvidia" / "cuda_nvrtc" / "lib"
+        bundled_cutensor = fake_env / "share" / "cupy_cuda_lib" / "12.x" / "cutensor" / "2.2" / "lib"
+        for d in (nested_cutensor, cublas_lib, nvrtc_lib, bundled_cutensor):
+            d.mkdir(parents=True)
+        (nested_cutensor / "libcutensor.so.2").write_bytes(b"")
+        (cublas_lib / "libcublasLt.so.12").write_bytes(b"")
+        (bundled_cutensor / "libcutensor.so.2").write_bytes(b"")
+
+        local_cache = self.tmp_path / "local_cupy_cache"
+        env_vars = mgr.build_worker_env(
+            repo_dir=ROOT,
+            drive_root=self.sync_dir,
+            worker_kind="main",
+            env_dir=fake_env,
+            cupy_cache_dir=local_cache,
+        )
+        ld_parts = env_vars.get("LD_LIBRARY_PATH", "").split(":")
+        self.assertIn(str(nested_cutensor), ld_parts)
+        self.assertIn(str(cublas_lib), ld_parts)
+        self.assertIn(str(nvrtc_lib), ld_parts)
+        self.assertIn(str(bundled_cutensor), ld_parts)
+        self.assertEqual(env_vars["CUPY_ACCELERATORS"], "cutensor,cub,nvmath")
+        self.assertEqual(env_vars["CUPY_CACHE_DIR"], str(local_cache))
+
+        # 3. CuPy kernel cache bidirectional sync (Drive <-> local SSD)
+        drive_cupy = self.sync_dir / "cache" / "cupy_cache"
+        drive_cupy.mkdir(parents=True, exist_ok=True)
+        (drive_cupy / "kernel_a.cubin").write_bytes(b"AAA")
+        self.assertEqual(mgr.sync_cupy_cache_from_drive(self.sync_dir, local_cache), 1)
+        self.assertEqual((local_cache / "kernel_a.cubin").read_bytes(), b"AAA")
+        # Second warm is a no-op
+        self.assertEqual(mgr.sync_cupy_cache_from_drive(self.sync_dir, local_cache), 0)
+
+        (local_cache / "kernel_b.cubin").write_bytes(b"BBB")
+        self.assertEqual(mgr.sync_cupy_cache_to_drive(self.sync_dir, local_cache), 1)
+        self.assertEqual((drive_cupy / "kernel_b.cubin").read_bytes(), b"BBB")
+        self.assertEqual(mgr.sync_cupy_cache_to_drive(self.sync_dir, local_cache), 0)
 
 
 if __name__ == "__main__":

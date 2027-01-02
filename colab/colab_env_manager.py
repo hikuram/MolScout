@@ -88,12 +88,24 @@ COMMON_SCI_PACKAGES: tuple[str, ...] = (
     "sella>=2.6.0",
 )
 
+GPU4PYSCF_CUDA12_LIBS: tuple[str, ...] = (
+    "nvidia-cublas-cu12",
+    "nvidia-cuda-runtime-cu12",
+    "nvidia-cuda-nvrtc-cu12",
+    "nvidia-cusolver-cu12",
+    "nvidia-cusparse-cu12",
+    "nvidia-cufft-cu12",
+    "nvidia-curand-cu12",
+    "nvidia-nvjitlink-cu12",
+)
+
 GPU4PYSCF_PACKAGES: tuple[str, ...] = (
     "pyscf>=2.13.0",
     "pyscf-dispersion",
     "gpu4pyscf-cuda12x",
     "cupy-cuda12x",
     "cutensor-cu12",
+    *GPU4PYSCF_CUDA12_LIBS,
 )
 
 TAURI_EXTRA_PACKAGES: tuple[str, ...] = (
@@ -139,6 +151,12 @@ try:
         info["gpu_name"] = raw_name.decode("utf-8", "replace") if isinstance(raw_name, bytes) else str(raw_name)
 except Exception as exc:
     info["cupy_runtime_error"] = f"{type(exc).__name__}: {exc}"
+try:
+    ctypes.CDLL("libcublasLt.so.12")
+    info["libcublasLt_dlopen"] = True
+except Exception as exc:
+    info["libcublasLt_dlopen"] = False
+    info["libcublasLt_error"] = f"{type(exc).__name__}: {exc}"
 try:
     lib = ctypes.CDLL("libcutensor.so.2")
     info["libcutensor_dlopen"] = True
@@ -433,10 +451,11 @@ def _discover_cuda_and_native_lib_dirs(env_dir: Path) -> list[str]:
         for so in sorted(env_dir.glob(pattern)):
             _add(so.parent)
 
-    # 2. Additional native libs in site-packages (cuBLAS / cuTENSOR / tblite)
+    # 2. All NVIDIA CUDA wheel lib dirs (cublas/cublasLt, cusolver, cusparse, nvrtc, etc.) + tblite
     for sp in sorted((env_dir / "lib").glob("python*/site-packages")):
-        for rel in ("nvidia/cublas/lib", "nvidia/cusolver/lib", "nvidia/cuda_runtime/lib", "tblite.libs"):
-            _add(sp / rel)
+        for nvidia_lib in sorted(sp.glob("nvidia/*/lib")):
+            _add(nvidia_lib)
+        _add(sp / "tblite.libs")
 
     # 3. Colab / system CUDA 12 libraries (provides libcublasLt.so.12 needed by libcutensor.so.2)
     for sys_dir in (
@@ -484,8 +503,8 @@ def register_cutensor_ldconfig(
         d for d in lib_dirs
         if any(Path(d).glob("libcutensor.so*"))
     ]
-    if cutensor_dirs:
-        # Include CUDA runtime dirs alongside cuTENSOR so libcublasLt.so.12 resolves too.
+    if cutensor_dirs or lib_dirs:
+        # Register both cuTENSOR and all venv nvidia/*/lib dirs (libcublasLt.so.12 etc.)
         conf_lines = list(dict.fromkeys([*cutensor_dirs, *lib_dirs]))
         try:
             Path("/etc/ld.so.conf.d/cutensor.conf").write_text(
@@ -629,6 +648,10 @@ def _ensure_cutensor_working(
         log_handle.flush()
 
     install_env = os.environ.copy()
+    lib_dirs = _discover_cuda_and_native_lib_dirs(spec.env_dir)
+    if lib_dirs:
+        existing_ld = install_env.get("LD_LIBRARY_PATH", "")
+        install_env["LD_LIBRARY_PATH"] = ":".join(lib_dirs + ([existing_ld] if existing_ld else []))
     try:
         run_logged_command(
             [str(spec.python_bin), "-m", "cupyx.tools.install_library", "--cuda", "12.x", "--library", "cutensor"],
@@ -871,7 +894,7 @@ def _build_orbmol_gpu4pyscf(
         log_handle=log_handle,
         heartbeat_cb=heartbeat_cb,
     )
-    # Install GPU4PySCF / CuPy / cuTENSOR cleanly from standard PyPI (keeping Torch pinned)
+    # Install GPU4PySCF / CuPy / cuTENSOR cleanly from standard PyPI (keeping Torch & its CUDA libs pinned)
     run_logged_command(
         [
             uv_bin,
@@ -881,7 +904,12 @@ def _build_orbmol_gpu4pyscf(
             str(spec.python_bin),
             "-c",
             str(constraint_file),
-            *GPU4PYSCF_PACKAGES,
+            "pyscf>=2.13.0",
+            "pyscf-dispersion",
+            "gpu4pyscf-cuda12x",
+            "cupy-cuda12x",
+            "cutensor-cu12",
+            "nvidia-cublas-cu12",
         ],
         log_handle=log_handle,
         heartbeat_cb=heartbeat_cb,
